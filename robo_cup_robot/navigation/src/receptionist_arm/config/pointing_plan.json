@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "intent": "Seat-facing receptionist POINTING gesture; NO camera, NO bag pickup",
+  "physical_validation": "UNVERIFIED: entire sweep, especially A3 -1.50 to -0.50, needs real robot clearance testing; encoder limits alone are insufficient",
+  "reference_home_switch_pose_rad_approx": [
+    0.0491,
+    0.3,
+    -1.2,
+    1.2595,
+    -1.516
+  ],
+  "home_to_ready": [
+    {
+      "joint": 0,
+      "radians": 1.06
+    },
+    {
+      "joint": 1,
+      "radians": -0.35
+    },
+    {
+      "joint": 2,
+      "radians": 0.9
+    },
+    {
+      "joint": 3,
+      "radians": -1.5
+    },
+    {
+      "joint": 4,
+      "radians": -0.2
+    }
+  ],
+  "ready_to_point": [
+    {
+      "joint": 3,
+      "radians": -0.5
+    },
+    {
+      "joint": 1,
+      "radians": -0.4
+    }
+  ],
+  "proposed_point_pose_rad": [
+    1.06,
+    -0.4,
+    0.9,
+    -0.5,
+    -0.2
+  ],
+  "point_to_home": [
+    {
+      "joint": 1,
+      "radians": -0.35
+    },
+    {
+      "joint": 3,
+      "radians": -1.5
+    },
+    {
+      "joint": 4,
+      "radians": -1.5
+    },
+    {
+      "joint": 3,
+      "radians": 1.24
+    },
+    {
+      "joint": 2,
+      "radians": -1.18
+    },
+    {
+      "joint": 1,
+      "radians": 0.28
+    },
+    {
+      "joint": 0,
+      "radians": 0.06
+    }
+  ],
+  "retract_note": "Reverse of ready_to_point then home_to_ready, ending just off the home switches (not pressing them). Added 2026-11-23 for receptionist retract; physically unverified."
+}

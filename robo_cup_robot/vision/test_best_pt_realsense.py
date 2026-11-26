@@ -3,6 +3,7 @@
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import cv2
 import rclpy
@@ -13,7 +14,7 @@ from ultralytics import YOLO
 from robo_cup_robot.vision.image_utils import image_msg_to_numpy
 
 
-WEIGHTS = "/home/eyec/Downloads/best.pt"
+WEIGHTS = Path(__file__).resolve().parent / "models" / "best.pt"
 IMAGE_TOPIC = "/camera/camera/color/image_raw"
 
 

@@ -21,3 +21,20 @@ __pycache__/
 
 /venv/
 /.venv/
+seat_test_results/
+
+# Local Python environments
+.robot-venv/
+.vision-venv/
+
+# Old copied ROS build folders (moved aside 2026-11-20) and YOLO run outputs
+robo_cup_robot/navigation/build_old/
+robo_cup_robot/navigation/install_old/
+robo_cup_robot/navigation/log_old/
+runs/
+
+# Downloaded YOLO models only used by the chair benchmark (~60 MB)
+robo_cup_robot/vision/models/yolo11_candidates/
+
+# Arm hardware approval receipt: a local, per-robot human sign-off
+robo_cup_robot/arm_handover/config_local/

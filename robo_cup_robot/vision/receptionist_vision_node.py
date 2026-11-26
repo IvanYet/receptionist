@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 import cv2
 import numpy as np
 import json
+import math
 import threading
 import time
 import os
@@ -15,6 +16,7 @@ import ollama
 from ultralytics import YOLO
 from robo_cup_robot.vision.image_utils import image_msg_to_numpy
 from robo_cup_robot.vision.scene_features import DEFAULT_VLM_MODEL, describe_person_features
+from robo_cup_robot.vision.face_encoder import FaceEncoder
 from robo_cup_robot.vision.guest_identity import GuestIdentityManager
 from robo_cup_robot.vision.osnet_encoder import OsnetEncoder
 from robo_cup_robot.vision.seat_occupancy import SeatOccupancy
@@ -125,6 +127,10 @@ class ReceptionistVisionNode(Node):
         # Camera Subscribers
         self.sub_color = self.create_subscription(
             Image, '/camera/camera/color/image_raw', self.color_callback, 10)
+        self.camera_fy = None
+        self.camera_cy = None
+        self.sub_camera_info = self.create_subscription(
+            CameraInfo, '/camera/camera/color/camera_info', self.camera_info_callback, 10)
         self.sub_depth = self.create_subscription(
             Image, '/camera/camera/aligned_depth_to_color/image_raw', self.depth_callback, 10)
 
@@ -138,6 +144,9 @@ class ReceptionistVisionNode(Node):
             String, '/robot/vision/identity_command', self.identity_command, 10)
         self.identity_status_pub = self.create_publisher(
             String, '/robot/vision/identity_status', 10)
+        # Unfiltered per-frame people for gaze control; receptionist_data is
+        # stability-filtered and published only every 3 s, too slow to steer by.
+        self.people_fast_pub = self.create_publisher(String, '/robot/vision/people_fast', 10)
 
         # Frame Cache & Thread Locks
         self.latest_frame = None
@@ -185,6 +194,7 @@ class ReceptionistVisionNode(Node):
         self.latest_person_track_ids = set()
         self.last_identity_inference_at = 0.0
         self.identity_encoder = None
+        self.face_encoder = None
         self.identity_ready = False
         self.last_identity_by_track = {}
 
@@ -193,6 +203,12 @@ class ReceptionistVisionNode(Node):
         self.vlm_enabled = os.getenv("RECEPTIONIST_VLM", "1").lower() in ("1", "true", "yes")
         self.vlm_status = "starting" if self.vlm_enabled else "disabled"
         self.vlm_queue = queue.Queue(maxsize=4)
+        # The VLM runs on CPU (num_gpu=0 in scene_features), so YOLO/pose keep
+        # the GPU unless RECEPTIONIST_YOLO_CPU=1.
+        self.yolo_on_cpu = os.getenv("RECEPTIONIST_YOLO_CPU", "0").lower() in ("1", "true", "yes")
+        self.latest_guest_boxes = {}
+        self.guest_description_pub = self.create_publisher(
+            String, '/robot/vision/guest_description', 10)
         if self.vlm_enabled:
             threading.Thread(target=self.vlm_worker, daemon=True).start()
 
@@ -223,6 +239,9 @@ class ReceptionistVisionNode(Node):
         """Start an explicit appearance enrollment for one named guest."""
         try:
             request = json.loads(message.data)
+            if request.get("action") == "describe_guest" and request.get("guest_id"):
+                self.describe_guest(str(request["guest_id"]))
+                return
             if request.get("action") != "enroll" or not request.get("guest_id"):
                 raise ValueError("expected action=enroll and a guest_id")
             guest_id = str(request["guest_id"]).strip()
@@ -242,14 +261,167 @@ class ReceptionistVisionNode(Node):
                     "track_id": None,
                     "target_track_id": target_track_id,
                     "embeddings": [],
+                    "faces": [],
+                    "timeout": float(request.get("timeout", 30.0)),
                     "last_sample_at": 0.0,
                     "last_seen_at": time.monotonic(),
                     "started_at": time.monotonic(),
                     "excluded_track_ids": known_tracks.intersection(self.latest_person_track_ids),
                 }
-            self.publish_identity_status(guest_id, "enrolling", "Show one guest clearly to the camera")
+            self.publish_identity_status(
+                guest_id, "enrolling", "Enrolling the nearest new person facing the camera")
         except Exception as exc:
             self.publish_identity_status(str(locals().get("guest_id", "")), "failed", str(exc))
+
+    def _pick_enrollment_target(self, raw_people, embeddings, faces, identity_by_track,
+                                depth, enrollment):
+        """Nearest visible new person with a usable body crop and (if available) a face."""
+        if enrollment["target_track_id"] is not None:
+            visible = {person[4] for person in raw_people}
+            target = enrollment["target_track_id"]
+            return (0.0, target) if target in visible else None
+        candidates = []
+        skipped = []
+        for index, (x1, y1, x2, y2, track_id) in enumerate(raw_people):
+            if (track_id is None or track_id in enrollment["excluded_track_ids"]
+                    or track_id in self.identity_manager.track_to_guest):
+                skipped.append(f"#{track_id} already a guest/untracked")
+                continue
+            # Skip people who already look like an enrolled guest. A body-only
+            # "maybe a guest" (similar clothes) is overruled when a visible face
+            # matches no enrolled guest.
+            state = identity_by_track.get(track_id, {}).get("state", "NEW_PERSON")
+            face_says_new = (
+                index < len(faces) and faces[index] is not None
+                and index < len(embeddings) and embeddings[index] is not None
+                and not self.identity_manager.matches_other_guest(embeddings[index], faces[index])
+            )
+            if state != "NEW_PERSON" and not (
+                    state in ("IDENTITY_AMBIGUOUS", "REID_CANDIDATE") and face_says_new):
+                skipped.append(f"#{track_id} {state}")
+                continue
+            if index >= len(embeddings) or embeddings[index] is None:
+                skipped.append(f"#{track_id} body box too small ({x2 - x1}x{y2 - y1}px)")
+                continue
+            if self.face_encoder is not None and faces[index] is None:
+                skipped.append(f"#{track_id} no face found (face the camera, come closer)")
+                continue
+            distance = self.calculate_accurate_distance(depth, x1, y1, x2, y2) if depth is not None else 0.0
+            candidates.append((distance, track_id))
+        if skipped and time.monotonic() - getattr(self, "_last_skip_log", 0.0) >= 2.0:
+            self._last_skip_log = time.monotonic()
+            self.get_logger().info("Enrollment waiting: " + "; ".join(skipped))
+        with_depth = [item for item in candidates if item[0] > 0.0]
+        if with_depth:
+            return min(with_depth)
+        # Without depth, only an unambiguous single candidate is safe.
+        return (0.0, candidates[0][1]) if len(candidates) == 1 else None
+
+    def _step_enrollment(self, raw_people, embeddings, faces, identity_by_track, depth, now):
+        """Help Me Carry-style front enrollment; caller holds identity_lock.
+
+        Locks one track (the requested tracker, else the nearest new person facing
+        the camera) and collects spaced, varied face+body samples from that track
+        only. Bystanders never reset progress; only losing the locked track does.
+        Returns (guest_id, reason) on failure, else None.
+        """
+        enrollment = self.identity_enrollment
+        if enrollment is None:
+            return None
+        guest_id = enrollment["guest_id"]
+        index_by_track = {person[4]: i for i, person in enumerate(raw_people) if person[4] is not None}
+        track_id = enrollment["track_id"]
+
+        if track_id is not None and track_id not in index_by_track:
+            if now - enrollment["last_seen_at"] <= 1.5:
+                return None  # brief detector miss; keep the lock and samples
+            if enrollment["target_track_id"] is not None:
+                self.identity_enrollment = None
+                return (guest_id, "Requested person left the camera view")
+            self.get_logger().info(f"Enrollment track {track_id} lost; restarting with nearest person")
+            enrollment.update(track_id=None, embeddings=[], faces=[])
+            track_id = None
+
+        if track_id is None:
+            picked = self._pick_enrollment_target(
+                raw_people, embeddings, faces, identity_by_track, depth, enrollment)
+            if picked is None:
+                return None
+            distance, track_id = picked
+            enrollment.update(track_id=track_id, embeddings=[], faces=[], last_seen_at=now)
+            self.get_logger().info(
+                f"Enrolling {guest_id}: locked nearest new person track {track_id} ({distance:.2f} m)")
+
+        index = index_by_track[track_id]
+        enrollment["last_seen_at"] = now
+        if now - enrollment["last_sample_at"] < 0.4:
+            return None
+        body = embeddings[index] if index < len(embeddings) else None
+        face = faces[index]
+        if body is None or (self.face_encoder is not None and face is None):
+            if time.monotonic() - getattr(self, "_last_skip_log", 0.0) >= 2.0:
+                self._last_skip_log = time.monotonic()
+                self.get_logger().info(
+                    f"Enrollment {len(enrollment['embeddings'])}/10 paused: "
+                    + ("no face visible" if body is not None else "body not fully visible"))
+            return None  # wait for a clear full view; do not discard progress
+        if face is not None and self.identity_manager.matches_other_guest(body, face):
+            if enrollment["target_track_id"] is not None:
+                self.identity_enrollment = None
+                return (guest_id, "This person already matches an enrolled guest")
+            self.get_logger().info(f"Track {track_id} matches an enrolled guest; choosing another person")
+            enrollment["excluded_track_ids"].add(track_id)
+            enrollment.update(track_id=None, embeddings=[], faces=[])
+            return None
+        if face is not None and any(float(np.dot(previous, face)) >= 0.998 for previous in enrollment["faces"]):
+            return None  # same view again; wait for the guest to turn slightly
+        enrollment["embeddings"].append(body)
+        if face is not None:
+            enrollment["faces"].append(face)
+        enrollment["last_sample_at"] = now
+        if len(enrollment["embeddings"]) < self.identity_manager.gallery_size:
+            return None
+
+        self.identity_enrollment = None
+        try:
+            self.identity_manager.enroll(
+                guest_id, track_id, enrollment["embeddings"], now,
+                face_embeddings=enrollment["faces"])
+        except Exception as exc:
+            return (guest_id, str(exc))
+        self.publish_identity_status(
+            guest_id, "enrolled",
+            f"Captured {len(enrollment['embeddings'])} body and {len(enrollment['faces'])} face samples")
+        identity_by_track[track_id] = {
+            "track_id": track_id, "guest_id": guest_id, "state": "TRACKING", "confidence": 1.0,
+        }
+        self.last_identity_by_track = dict(identity_by_track)
+        return None
+
+    def publish_guest_description(self, guest_id, features=None, error=""):
+        message = String()
+        message.data = json.dumps({"guest_id": guest_id, "features": features or {}, "error": error})
+        self.guest_description_pub.publish(message)
+
+    def describe_guest(self, guest_id):
+        """Queue a VLM description of ONE enrolled guest, cropped to their box."""
+        if not self.vlm_enabled:
+            self.publish_guest_description(guest_id, error="vision language model disabled or unavailable")
+            return
+        with self.lock:
+            frame = None if self.latest_frame is None else self.latest_frame.copy()
+        box = self.latest_guest_boxes.get(guest_id)
+        if frame is None or box is None:
+            self.publish_guest_description(guest_id, error="guest not visible right now")
+            return
+        x1, y1, x2, y2 = box
+        h, w = frame.shape[:2]
+        pad_x, pad_y = int(0.15 * (x2 - x1)), int(0.10 * (y2 - y1))
+        crop = frame[max(0, y1 - pad_y):min(h, y2 + pad_y), max(0, x1 - pad_x):min(w, x2 + pad_x)].copy()
+        try:
+            self.vlm_queue.put_nowait(("describe_guest", guest_id, crop))
+        except queue.Full:
+            self.publish_guest_description(guest_id, error="vision language model busy")
 
     def publish_identity_status(self, guest_id, status, detail=""):
         message = String()
@@ -265,6 +437,29 @@ class ReceptionistVisionNode(Node):
                 self.latest_frame_received_at = time.monotonic()
         except Exception: 
             pass
+
+    def camera_info_callback(self, msg):
+        if msg.k[4] > 0:
+            self.camera_fy, self.camera_cy = float(msg.k[4]), float(msg.k[5])
+
+    def head_height(self, depth_frame, box, image_height, tuning):
+        """Head height above the floor (m) of a person box, and whether it is cut off.
+
+        Uses the box top as the head and the torso depth as its distance, with
+        the camera height/pitch from tuning (measured on the robot: 0.955 m,
+        -1.2 deg). Returns (None, False) without a depth reading.
+        """
+        x1, y1, x2, y2 = box
+        distance = self.calculate_accurate_distance(depth_frame, x1, y1, x2, y2)
+        if distance <= 0.0:
+            return None, False
+        fy = self.camera_fy or image_height / (2 * math.tan(math.radians(32.2)))
+        cy = self.camera_cy if self.camera_cy is not None else image_height / 2.0
+        pitch = math.radians(tuning.get("camera_pitch_deg", -1.2))
+        y_down = (y1 - cy) * distance / fy  # optical frame: +Y points down
+        drop = y_down * math.cos(pitch) + distance * math.sin(pitch)
+        height = tuning.get("camera_height_m", 0.955) - drop
+        return round(height, 2), y1 <= 3
 
     def depth_callback(self, msg):
         try:
@@ -338,13 +533,15 @@ class ReceptionistVisionNode(Node):
             self.get_logger().error(f"Ollama VLM unavailable; using YOLO only: {exc}")
             while True:
                 try:
-                    job_type, _, _ = self.vlm_queue.get_nowait()
+                    job_type, job_id, _ = self.vlm_queue.get_nowait()
                 except queue.Empty:
                     break
                 if job_type == "describe":
                     self.publish_description(
                         "The vision model is unavailable. Check that Ollama is running and the configured model is installed."
                     )
+                elif job_type == "describe_guest":
+                    self.publish_guest_description(job_id, error="vision language model unavailable")
                 self.vlm_queue.task_done()
             return
 
@@ -360,12 +557,22 @@ class ReceptionistVisionNode(Node):
                 if job_type == "describe":
                     answer = describe_person_features(encoded_image.tobytes(), model_name)
                     self.publish_description(answer or "I could not identify the scene clearly.")
+                elif job_type == "describe_guest":
+                    answer = describe_person_features(encoded_image.tobytes(), model_name)
+                    features = {}
+                    for line in (answer or "").splitlines():
+                        key, _, value = line.partition(":")
+                        if value.strip():
+                            features[key.strip().lower().replace(" ", "_")] = value.strip()
+                    self.publish_guest_description(job_id, features=features)
             except Exception as exc:
                 self.get_logger().warning(f"Ollama VLM inference failed: {exc}")
                 if job_type == "describe":
                     self.publish_description(
                         "I could not describe the camera view. Please try again."
                     )
+                elif job_type == "describe_guest":
+                    self.publish_guest_description(job_id, error=f"VLM failed: {exc}")
             finally:
                 self.vlm_queue.task_done()
 
@@ -465,6 +672,12 @@ class ReceptionistVisionNode(Node):
             self.get_logger().info("OSNet appearance encoder ready for guest identity")
         except Exception as exc:
             self.get_logger().warning(f"Guest ReID unavailable; identity will remain uncertain: {exc}")
+        try:
+            self.face_encoder = FaceEncoder()
+            self.get_logger().info("YuNet/SFace face encoder ready for guest identity")
+        except Exception as exc:
+            self.face_encoder = None
+            self.get_logger().warning(f"Face models unavailable; enrollment will use body only: {exc}")
         print("[WORKER] Vision engine loaded!")
 
         last_processed_frame_id = -1
@@ -494,7 +707,7 @@ class ReceptionistVisionNode(Node):
                 }
                 # The laptop's 4 GB GPU cannot hold both models. Keep YOLO on
                 # CPU when Moondream is enabled so its GPU has the available VRAM.
-                if self.vlm_enabled:
+                if self.yolo_on_cpu:
                     inference_args["device"] = "cpu"
                 tracking_args = dict(inference_args)
                 tracking_args["persist"] = True
@@ -540,6 +753,14 @@ class ReceptionistVisionNode(Node):
                         or aspect_ratio > tuning.get("seat_aspect_max", 1.8)
                     ):
                         continue
+                    # Range gate from depth instead of pixel size: keeps real
+                    # chairs out to seat_max_distance while dropping the far
+                    # background furniture the old size limits were hiding.
+                    if depth_to_process is not None:
+                        distance = self.calculate_accurate_distance(
+                            depth_to_process, x1, y1, x2, y2)
+                        if distance <= 0.0 or distance > tuning.get("seat_max_distance", 4.5):
+                            continue
                     chair_detections.append((x1, y1, x2, y2, track_id, cls_id))
 
                 # Associate pose detections with tracked person boxes by IoU.
@@ -547,7 +768,7 @@ class ReceptionistVisionNode(Node):
                 if raw_people and pose_model is not None:
                     try:
                         pose_args = {"verbose": False, "conf": 0.35}
-                        if self.vlm_enabled:
+                        if self.yolo_on_cpu:
                             pose_args["device"] = "cpu"
                         pose_results = pose_model(frame_to_process, **pose_args)[0]
                         used_pose_indices = set()
@@ -598,10 +819,22 @@ class ReceptionistVisionNode(Node):
                     except Exception as exc:
                         embeddings = []
                         self.get_logger().warning(f"OSNet inference failed: {exc}")
+                    faces = [None] * len(raw_people)
+                    if self.face_encoder is not None and raw_people:
+                        try:
+                            faces = self.face_encoder.faces_for_people(
+                                frame_to_process, [person[:4] for person in raw_people]
+                            )
+                        except Exception as exc:
+                            self.get_logger().warning(f"Face inference failed: {exc}")
                     observations = []
-                    for person, embedding in zip(raw_people, embeddings):
+                    for index, person in enumerate(raw_people):
                         if person[4] is not None:
-                            observations.append({"track_id": person[4], "embedding": embedding})
+                            observations.append({
+                                "track_id": person[4],
+                                "embedding": embeddings[index] if index < len(embeddings) else None,
+                                "face": faces[index],
+                            })
 
                     with self.identity_lock:
                         identity_observations = self.identity_manager.observe(observations, now)
@@ -610,80 +843,10 @@ class ReceptionistVisionNode(Node):
                     self.last_identity_by_track = dict(identity_by_track)
 
                     with self.identity_lock:
-                        enrollment = self.identity_enrollment
-                        if enrollment is not None:
-                            distance_by_track = {}
-                            for person in raw_people:
-                                track_id = person[4]
-                                if track_id is None:
-                                    continue
-                                distance = self.calculate_accurate_distance(
-                                    depth_to_process, *person[:4]
-                                )
-                                if distance > 0.0:
-                                    distance_by_track[track_id] = distance
-                            candidate_track = self.identity_manager.select_enrollment_candidate(
-                                [person[4] for person in raw_people],
-                                identity_observations,
-                                enrollment["excluded_track_ids"],
-                                distance_by_track=distance_by_track,
-                                preferred_track_id=enrollment.get("track_id"),
-                                locked_track_id=enrollment.get("target_track_id"),
-                            )
-                            if candidate_track is not None:
-                                track_id = candidate_track
-                                candidate_index = next(
-                                    idx for idx, person in enumerate(raw_people)
-                                    if person[4] == candidate_track
-                                )
-                                if candidate_index >= len(embeddings):
-                                    enrollment["embeddings"].clear()
-                                    enrollment["track_id"] = None
-                                    enrollment["last_seen_at"] = now
-                                else:
-                                    if enrollment["track_id"] != track_id:
-                                        enrollment["track_id"] = track_id
-                                        enrollment["embeddings"].clear()
-                                        self.get_logger().info(
-                                            "Enrolling nearest visible new person "
-                                            f"track {track_id} "
-                                            f"({distance_by_track.get(track_id, 0.0):.2f} m)"
-                                        )
-                                    enrollment["last_seen_at"] = now
-                                    if now - enrollment["last_sample_at"] >= 0.4:
-                                        enrollment["embeddings"].append(embeddings[candidate_index])
-                                        enrollment["last_sample_at"] = now
-                                    if len(enrollment["embeddings"]) >= self.identity_manager.gallery_size:
-                                        guest_id = enrollment["guest_id"]
-                                        try:
-                                            self.identity_manager.enroll(
-                                                guest_id, track_id, enrollment["embeddings"], now
-                                            )
-                                        except Exception as exc:
-                                            enrollment_failed = (guest_id, str(exc))
-                                        else:
-                                            self.publish_identity_status(
-                                                guest_id, "enrolled",
-                                                f"Captured {len(enrollment['embeddings'])} appearance samples",
-                                            )
-                                            identity_by_track[track_id] = {
-                                                "track_id": track_id,
-                                                "guest_id": guest_id,
-                                                "state": "TRACKING",
-                                                "confidence": 1.0,
-                                            }
-                                            self.last_identity_by_track = dict(identity_by_track)
-                                        self.identity_enrollment = None
-                            elif not raw_people:
-                                if now - enrollment["last_seen_at"] > 1.25:
-                                    enrollment["track_id"] = None
-                                    enrollment["embeddings"].clear()
-                            else:
-                                # A crowd, unresolved old guest, or multiple
-                                # unknown people makes the enrollment target unclear.
-                                enrollment["track_id"] = None
-                                enrollment["embeddings"].clear()
-                                enrollment["last_seen_at"] = now
+                        enrollment_failed = self._step_enrollment(
+                            raw_people, embeddings, faces, identity_by_track,
+                            depth_to_process, now,
+                        )
 
                 if not should_encode:
                     identity_by_track = {
@@ -694,7 +857,7 @@ class ReceptionistVisionNode(Node):
 
                 with self.identity_lock:
                     enrollment = self.identity_enrollment
-                    if enrollment is not None and now - enrollment["started_at"] > 30.0:
+                    if enrollment is not None and now - enrollment["started_at"] > enrollment["timeout"]:
                         guest_id = enrollment["guest_id"]
                         self.identity_enrollment = None
                         enrollment_failed = (guest_id, "Timed out before collecting stable appearance samples")
@@ -702,12 +865,37 @@ class ReceptionistVisionNode(Node):
                 if enrollment_failed:
                     self.publish_identity_status(*enrollment_failed[:1], "failed", enrollment_failed[1])
 
+                self.latest_guest_boxes = {
+                    identity_by_track[track_id]["guest_id"]: (px1, py1, px2, py2)
+                    for px1, py1, px2, py2, track_id in raw_people
+                    if identity_by_track.get(track_id, {}).get("guest_id")
+                }
+                fast = String()
+                fast.data = json.dumps({
+                    "image_width": int(frame_to_process.shape[1]),
+                    "people": [
+                        {
+                            "tracker_id": track_id,
+                            "guest_id": identity_by_track.get(track_id, {}).get("guest_id"),
+                            "identity_state": identity_by_track.get(track_id, {}).get("state", "UNENROLLED"),
+                            "center_pixel_x": (px1 + px2) / 2.0,
+                        }
+                        for px1, _, px2, _, track_id in raw_people
+                    ],
+                })
+                self.people_fast_pub.publish(fast)
+
                 current_frame_candidates = {}
                 active_ids = []
                 now = time.monotonic()
 
                 # Stable spatial IDs and debounced seat status survive temporary
                 # detector ID changes and brief person/seat occlusion.
+                heads_by_person = {}
+                if depth_to_process is not None:
+                    for person_index, person in enumerate(raw_people):
+                        heads_by_person[person_index] = self.head_height(
+                            depth_to_process, person[:4], frame_to_process.shape[0], tuning)
                 seat_tracks = self.seat_occupancy.update(
                     chair_detections,
                     nested_track_ids,
@@ -716,6 +904,7 @@ class ReceptionistVisionNode(Node):
                     pose_by_person,
                     frame_to_process.shape,
                     captured_at or now,
+                    heads=heads_by_person,
                 )
                 for seat_id, track in seat_tracks.items():
                     x1, y1, x2, y2 = track["bbox"]
@@ -758,9 +947,11 @@ class ReceptionistVisionNode(Node):
                         depth_to_process, px1, py1, px2, py2
                     )
                     posture, pose_confidence = pose_by_person.get(idx, ("unknown", 0.0))
+                    head_m, head_cut = heads_by_person.get(idx, (None, False))
+                    head_label = "" if head_m is None else f", head {'>' if head_cut else ''}{head_m}m"
                     self.smooth_bbox(
                         p_id, (px1, py1, px2, py2),
-                        f"{guest_id or state} ({posture}, {dist_m}m)", (255, 255, 0)
+                        f"{guest_id or state} ({posture}{head_label}, {dist_m}m)", (255, 255, 0)
                     )
                     current_frame_candidates[p_id] = {
                         "category": "person",
@@ -775,6 +966,8 @@ class ReceptionistVisionNode(Node):
                             "identity_hits": identity.get("hits", 0),
                             "posture": posture,
                             "pose_confidence": pose_confidence,
+                            "head_height_m": head_m,
+                            "head_cut_off": head_cut,
                             "distance_meters": dist_m,
                             "center_pixel_x": int((px1 + px2) / 2),
                         },
@@ -817,9 +1010,10 @@ class ReceptionistVisionNode(Node):
                             verified_payload["people"].append(reg_info["data"])
                 self.latest_tuning_status = verified_payload
 
-                # Publish to ROS 2 topic once every 3.0 seconds
+                # Publish every 0.5 s: seating confirmation and facing react to
+                # this topic, and 3 s made the robot respond several seconds late.
                 current_time = time.time()
-                if (current_time - self.last_pub_time) >= 3.0:
+                if (current_time - self.last_pub_time) >= 0.5:
                     msg = String()
                     msg.data = json.dumps(verified_payload)
                     self.receptionist_pub.publish(msg)

@@ -25,7 +25,9 @@ class GuestIdentityManager:
     """Bind logical guest IDs to transient tracker IDs using frozen galleries."""
 
     def __init__(self, gallery_size=10, recover_threshold=0.60,
-                 track_threshold=0.60, margin=0.06, min_hits=3, max_missing_s=60.0):
+                 track_threshold=0.60, margin=0.06, min_hits=3, max_missing_s=60.0,
+                 face_threshold=0.45, contradiction_frames=3, quarantine_s=5.0,
+                 hard_contradiction=0.30):
         if (gallery_size < 2 or not 0 < track_threshold < 1
                 or not 0 < recover_threshold < 1 or margin < 0 or min_hits < 2):
             raise ValueError("invalid identity-manager configuration")
@@ -35,14 +37,26 @@ class GuestIdentityManager:
         self.margin = float(margin)
         self.min_hits = int(min_hits)
         self.max_missing_s = float(max_missing_s)
+        self.face_threshold = float(face_threshold)
+        # A tracked guest is dropped only after several doubtful frames in a
+        # row (sitting down or turning changes how the body looks); a clearly
+        # different person on the same tracker ID is still dropped at once.
+        self.contradiction_frames = int(contradiction_frames)
+        self.quarantine_s = float(quarantine_s)
+        self.hard_contradiction = float(hard_contradiction)
+        self.contradictions = {}     # tracker ID -> consecutive doubtful frames
         self.guests = {}             # logical ID -> frozen embedding gallery + state
         self.track_to_guest = {}     # current tracker ID -> logical guest ID
         self.pending = {}            # tracker ID -> (logical ID, hit count, last time)
         self.quarantined_tracks = {} # tracker ID -> expiry time after a contradiction
         self.embedding_size = None
 
-    def enroll(self, guest_id, track_id, embeddings, now):
-        """Explicitly enroll a guest from multiple stable views of one person."""
+    def enroll(self, guest_id, track_id, embeddings, now, face_embeddings=()):
+        """Explicitly enroll a guest from multiple stable views of one person.
+
+        ``face_embeddings`` (SFace) are optional; when present, a visible face
+        decides identity first, as in the Help Me Carry follower.
+        """
         if not isinstance(guest_id, str) or not guest_id.strip():
             raise ValueError("guest_id is required")
         guest_id = guest_id.strip()
@@ -57,14 +71,19 @@ class GuestIdentityManager:
         if len(dims) != 1 or (self.embedding_size is not None and len(gallery[0]) != self.embedding_size):
             raise ValueError("appearance embedding dimensions do not match")
         self.embedding_size = len(gallery[0])
+        faces = tuple(_unit(item) for item in face_embeddings)
         self.guests[guest_id] = {
             "gallery": tuple(item.copy() for item in gallery),
+            "faces": faces,
             "track_id": track_id,
             "state": "TRACKING",
             "last_seen": float(now),
             "confidence": 1.0,
         }
         self.track_to_guest[track_id] = guest_id
+        # The track now has a confirmed identity; drop earlier doubts about it.
+        self.quarantined_tracks.pop(track_id, None)
+        self.pending.pop(track_id, None)
         return guest_id
 
     def _score(self, gallery, embedding):
@@ -74,6 +93,53 @@ class GuestIdentityManager:
         similarities = sorted(float(np.dot(sample, vector)) for sample in gallery)
         count = max(2, len(similarities) // 3)
         return sum(similarities[-count:]) / count
+
+    @staticmethod
+    def _face_score(faces, face):
+        if not faces or face is None:
+            return None
+        vector = _unit(face)
+        similarities = sorted(float(np.dot(sample, vector)) for sample in faces)
+        count = max(1, (len(similarities) + 2) // 3)
+        return sum(similarities[-count:]) / count
+
+    def profile_score(self, record, embedding, face, body_threshold):
+        """Return (score, accepted) for one person against one guest record.
+
+        Same rule as Help Me Carry: a visible face below ``face_threshold``
+        rejects the guest outright; a matching face is accepted unless the body
+        strongly disagrees. Without a usable face, body ReID decides.
+        """
+        body = None
+        if embedding is not None:
+            try:
+                body = self._score(record["gallery"], embedding)
+            except ValueError:
+                body = None
+        face_score = self._face_score(record.get("faces"), face)
+        if face_score is not None:
+            if face_score < self.face_threshold:
+                return face_score, False
+            if body is not None and body < 0.35:
+                return face_score, False
+            return 0.78 * face_score + (0.22 * body if body is not None else 0.0), True
+        if body is None:
+            return None, False
+        return body, body >= body_threshold
+
+    def matches_other_guest(self, embedding, face):
+        """True when a face+body observation already looks like an enrolled guest."""
+        for record in self.guests.values():
+            face_score = self._face_score(record.get("faces"), face)
+            if face_score is None or face_score < self.face_threshold:
+                continue
+            try:
+                body = self._score(record["gallery"], embedding) if embedding is not None else 0.0
+            except ValueError:
+                body = 0.0
+            if body >= 0.40:
+                return True
+        return False
 
     @staticmethod
     def select_enrollment_candidate(person_track_ids, identity_results,
@@ -152,20 +218,37 @@ class GuestIdentityManager:
             if guest_id is None:
                 continue
             record = self.guests[guest_id]
-            embedding = obs.get("embedding")
-            score = None
-            if embedding is not None:
-                try:
-                    score = self._score(record["gallery"], embedding)
-                except ValueError:
-                    pass
-            if score is not None and score < self.track_threshold:
+            embedding, face = obs.get("embedding"), obs.get("face")
+            score, accepted = self.profile_score(record, embedding, face, self.track_threshold)
+            face_score = self._face_score(record.get("faces"), face)
+            if face_score is not None and face_score >= self.face_threshold:
+                accepted = True  # the face confirms it, even if the body looks different
+            if score is not None and not accepted and face is not None:
+                # One odd face angle: keep the track while the body still matches.
+                _, accepted = self.profile_score(
+                    {"gallery": record["gallery"]}, embedding, None, self.track_threshold)
+            if score is not None and not accepted:
+                body = None
+                if embedding is not None:
+                    try:
+                        body = self._score(record["gallery"], embedding)
+                    except ValueError:
+                        body = None
+                hard = ((body is not None and body < self.hard_contradiction)
+                        or (face_score is not None and face_score < self.hard_contradiction))
+                misses = self.contradictions.get(track_id, 0) + 1
+                self.contradictions[track_id] = misses
+                if not hard and misses < self.contradiction_frames:
+                    active_guest_ids.add(guest_id)  # doubtful, but keep the guest for now
+                    continue
+                self.contradictions.pop(track_id, None)
                 self.track_to_guest.pop(track_id, None)
-                self.quarantined_tracks[track_id] = now + self.max_missing_s
+                self.quarantined_tracks[track_id] = now + self.quarantine_s
                 record["state"] = "IDENTITY_AMBIGUOUS"
                 record["confidence"] = score
                 ambiguous_tracks.add(track_id)
                 continue
+            self.contradictions.pop(track_id, None)
             active_guest_ids.add(guest_id)
         for obs in observations:
             track_id = obs.get("track_id")
@@ -182,18 +265,17 @@ class GuestIdentityManager:
                 del self.quarantined_tracks[track_id]
             guest_id = self.track_to_guest.get(track_id)
             embedding = obs.get("embedding")
+            face = obs.get("face")
             if guest_id is not None:
                 record = self.guests[guest_id]
                 record["last_seen"] = now
                 record["state"] = "TRACKING"
-                record["confidence"] = (
-                    self._score(record["gallery"], embedding)
-                    if embedding is not None else 1.0
-                )
+                score, _ = self.profile_score(record, embedding, face, self.track_threshold)
+                record["confidence"] = score if score is not None else 1.0
                 results.append(self._result(track_id, guest_id, "TRACKING", record["confidence"]))
                 continue
 
-            if embedding is None:
+            if embedding is None and face is None:
                 results.append(self._result(track_id, None, "NEW_PERSON", 0.0))
                 continue
 
@@ -201,19 +283,19 @@ class GuestIdentityManager:
             for candidate_id, record in self.guests.items():
                 if candidate_id in active_guest_ids:
                     continue
-                try:
-                    candidates.append((candidate_id, self._score(record["gallery"], embedding)))
-                except ValueError:
-                    continue
+                score, accepted = self.profile_score(
+                    record, embedding, face, self.recover_threshold)
+                if score is not None:
+                    candidates.append((candidate_id, score, accepted))
             candidates.sort(key=lambda item: item[1], reverse=True)
             if not candidates:
                 self.pending.pop(track_id, None)
                 results.append(self._result(track_id, None, "NEW_PERSON", 0.0))
                 continue
 
-            best_id, best_score = candidates[0]
+            best_id, best_score, best_accepted = candidates[0]
             second_score = candidates[1][1] if len(candidates) > 1 else -1.0
-            if best_score < self.recover_threshold:
+            if not best_accepted:
                 self.pending.pop(track_id, None)
                 results.append(self._result(track_id, None, "NEW_PERSON", best_score))
             elif best_score - second_score < self.margin:

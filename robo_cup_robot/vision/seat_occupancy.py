@@ -31,6 +31,8 @@ class SeatOccupancy:
             "seat_keep_s": 4.0,
             "seat_overlap_min": 0.20,
             "seat_fallback_overlap": 0.55,
+            "seat_head_sitting_max": 1.40,
+            "seat_head_standing_min": 1.50,
         }
 
     def configure(self, values):
@@ -40,7 +42,16 @@ class SeatOccupancy:
             for key in self.tuning
         }
 
-    def update(self, detections, suppressed_ids, nested_boxes, people, poses, frame_shape, now):
+    def update(self, detections, suppressed_ids, nested_boxes, people, poses, frame_shape, now,
+               heads=None):
+        """Update seat statuses for one camera frame.
+
+        ``heads`` maps a person index to (head height above the floor in m,
+        cut_off). cut_off means the head is above the image top, so the height
+        is only a lower bound. Head height breaks ties when the pose model is
+        unsure: a seated adult's head is ~1.0-1.4 m, a standing one ~1.5-1.9 m.
+        """
+        heads = heads or {}
         tuning = self.tuning
         if self.last_frame_at is not None and now - self.last_frame_at > tuning["seat_hold_s"]:
             for track in self.tracks.values():
@@ -89,7 +100,12 @@ class SeatOccupancy:
         height, width = frame_shape[:2]
         for index, (x1, y1, x2, y2, _) in enumerate(people):
             posture, confidence = poses.get(index, ("unknown", 0.0))
-            if posture == "standing":
+            head, cut_off = heads.get(index, (None, False))
+            low_head = head is not None and not cut_off and head <= tuning["seat_head_sitting_max"]
+            high_head = head is not None and head >= tuning["seat_head_standing_min"]
+            if posture != "sitting" and high_head:
+                continue  # clearly standing, whatever the pose model is unsure about
+            if posture == "standing" and not low_head:
                 continue
             bbox = (x1, y1, x2, y2)
             # The earlier Receptionist detector's aspect/coverage check is a
@@ -110,15 +126,24 @@ class SeatOccupancy:
                 if ratio < tuning["seat_overlap_min"] and not couch_overlap:
                     continue
                 # A missed chair may still be behind a sitting person. Require
-                # stronger overlap to extend it beyond a brief detector gap.
-                if seat_id not in visible and ratio <= tuning["seat_fallback_overlap"] and now - track["last_detection"] > tuning["seat_hold_s"]:
+                # stronger overlap to extend it beyond a brief detector gap,
+                # unless the chair was already confirmed occupied: a seated
+                # person usually hides the whole chair, so its detection
+                # vanishes while the person stays where the chair was.
+                if (seat_id not in visible and ratio <= tuning["seat_fallback_overlap"]
+                        and now - track["last_detection"] > tuning["seat_hold_s"]
+                        and track["status"] != "occupied seat"):
                     continue
                 rank = (ratio + 0.08 * (seat_id in visible), ratio)
                 if rank > best_rank:
                     best_seat, best_rank = seat_id, rank
             if best_seat is None:
                 continue
-            if posture == "sitting" or (compact and best_rank[1] > tuning["seat_fallback_overlap"]):
+            # Keep an occupied chair occupied through pose flicker: an
+            # "unknown" pose on the same spot is the same seated person.
+            still_seated = self.tracks[best_seat]["status"] == "occupied seat"
+            if (posture == "sitting" or still_seated or low_head
+                    or (compact and best_rank[1] > tuning["seat_fallback_overlap"])):
                 sitting[best_seat] = max(sitting.get(best_seat, 0.0), confidence if posture == "sitting" else 0.0)
             else:
                 uncertain.add(best_seat)

@@ -8,10 +8,11 @@ from urllib.parse import urlparse
 
 
 DEFAULTS = {
-    "seat_confidence": 0.75,
-    "seat_min_width": 70,
-    "seat_min_height": 90,
-    "seat_min_area": 7000,
+    "seat_confidence": 0.60,
+    "seat_max_distance": 4.5,
+    "seat_min_width": 25,
+    "seat_min_height": 40,
+    "seat_min_area": 1500,
     "seat_aspect_min": 0.45,
     "seat_aspect_max": 1.8,
     "seat_confirm_s": 1.0,
@@ -19,6 +20,10 @@ DEFAULTS = {
     "seat_keep_s": 4.0,
     "seat_overlap_min": 0.20,
     "seat_fallback_overlap": 0.55,
+    "seat_head_sitting_max": 1.40,
+    "seat_head_standing_min": 1.50,
+    "camera_height_m": 0.955,
+    "camera_pitch_deg": -1.2,
     "reid_recover_threshold": 0.60,
     "reid_track_threshold": 0.60,
     "reid_margin": 0.06,
@@ -27,6 +32,7 @@ DEFAULTS = {
 
 RANGES = {
     "seat_confidence": (0.45, 0.99, 0.01),
+    "seat_max_distance": (1.0, 8.0, 0.1),
     "seat_min_width": (20, 400, 1),
     "seat_min_height": (20, 400, 1),
     "seat_min_area": (500, 100000, 100),
@@ -37,6 +43,10 @@ RANGES = {
     "seat_keep_s": (1.0, 15.0, 0.5),
     "seat_overlap_min": (0.05, 0.8, 0.01),
     "seat_fallback_overlap": (0.3, 0.95, 0.01),
+    "seat_head_sitting_max": (0.8, 1.8, 0.01),
+    "seat_head_standing_min": (0.8, 2.2, 0.01),
+    "camera_height_m": (0.2, 2.0, 0.005),
+    "camera_pitch_deg": (-30.0, 30.0, 0.1),
     "reid_recover_threshold": (0.3, 0.99, 0.01),
     "reid_track_threshold": (0.3, 0.99, 0.01),
     "reid_margin": (0.0, 0.3, 0.01),
@@ -45,6 +55,7 @@ RANGES = {
 
 LABELS = {
     "seat_confidence": "Seat detector confidence",
+    "seat_max_distance": "Maximum seat distance (m, from depth)",
     "seat_min_width": "Minimum seat width (px)",
     "seat_min_height": "Minimum seat height (px)",
     "seat_min_area": "Minimum seat area (px²)",
@@ -55,6 +66,10 @@ LABELS = {
     "seat_keep_s": "Retain seat track (s)",
     "seat_overlap_min": "Minimum person / seat overlap",
     "seat_fallback_overlap": "Pose fallback overlap",
+    "seat_head_sitting_max": "Head height counted as sitting, at most (m)",
+    "seat_head_standing_min": "Head height counted as standing, at least (m)",
+    "camera_height_m": "Camera height above floor (m)",
+    "camera_pitch_deg": "Camera pitch (deg, + = looking down)",
     "reid_recover_threshold": "ReID recovery similarity",
     "reid_track_threshold": "Bound track similarity",
     "reid_margin": "ReID best-match margin",

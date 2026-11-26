@@ -43,8 +43,8 @@ class Receptionist1:
     def start(self):
         """Return the fixed opening for this phase."""
         opening = (
-            "Hello, guest. Please look at me and smile. Please wait until I finish "
-            "speaking before you answer. What is your name?"
+            "Hello, guest. Please look at me and smile. Please speak after you "
+            "hear a sound. What is your name?"
         )
         self.messages.append({"role": "assistant", "content": opening})
         return opening

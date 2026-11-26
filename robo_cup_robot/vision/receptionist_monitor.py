@@ -31,6 +31,10 @@ class ReceptionistMonitor:
         self._spin = None
         self._camera_fx = None
         self._camera_cx = None
+        self._fast_people = []
+        self._fast_image_width = None
+        self._fast_people_at = 0.0
+        self._cmd_vel_publisher = None
 
     def start(self):
         """Start a ROS 2 subscriber thread; return False when ROS is unavailable."""
@@ -67,6 +71,15 @@ class ReceptionistMonitor:
             self._describe_publisher = self._node.create_publisher(
                 String, "/robot/vision/describe_request", 10
             )
+            self._node.create_subscription(
+                String, "/robot/vision/people_fast", self._on_people_fast, 10
+            )
+            self._guest_descriptions = {}
+            self._node.create_subscription(
+                String, "/robot/vision/guest_description", self._on_guest_description, 10
+            )
+            from geometry_msgs.msg import Twist
+            self._cmd_vel_publisher = self._node.create_publisher(Twist, "/cmd_vel", 10)
             from geometry_msgs.msg import PoseWithCovarianceStamped
             self._initial_pose_publisher = self._node.create_publisher(
                 PoseWithCovarianceStamped, "/initialpose", 10
@@ -417,6 +430,120 @@ class ReceptionistMonitor:
             self._vision_sequence += 1
         self._received.set()
 
+    def _on_guest_description(self, message):
+        try:
+            payload = json.loads(message.data)
+            guest_id = payload["guest_id"]
+        except (json.JSONDecodeError, TypeError, KeyError):
+            return
+        with self._lock:
+            self._guest_descriptions[guest_id] = payload
+
+    def request_guest_description(self, guest_id):
+        """Ask the vision node to describe this enrolled guest (cropped); returns immediately."""
+        publisher = getattr(self, "_identity_command_publisher", None)
+        if self._node is None or publisher is None or not self._wait_subscribed(publisher):
+            return False
+        from std_msgs.msg import String
+        with self._lock:
+            self._guest_descriptions.pop(guest_id, None)
+        publisher.publish(String(data=json.dumps({"action": "describe_guest", "guest_id": guest_id})))
+        return True
+
+    def guest_description(self, guest_id, timeout=0.0):
+        """Return {'features': {...}} once ready, or None. Non-blocking with timeout=0."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                result = getattr(self, "_guest_descriptions", {}).get(guest_id)
+            if result is not None or time.monotonic() >= deadline:
+                return result
+            time.sleep(0.1)
+
+    def _on_people_fast(self, message):
+        try:
+            payload = json.loads(message.data)
+            people = payload.get("people", [])
+            width = payload.get("image_width")
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            return
+        with self._lock:
+            self._fast_people = people if isinstance(people, list) else []
+            self._fast_image_width = width
+            self._fast_people_at = time.monotonic()
+
+    def _publish_turn(self, angular_z):
+        from geometry_msgs.msg import Twist
+        twist = Twist()
+        twist.angular.z = float(angular_z)
+        self._cmd_vel_publisher.publish(twist)
+
+    def face_guest(self, guest_id, duration=None, stop_event=None, gain=1.2,
+                   max_speed=0.6, min_speed=0.30, deadband=0.05, lost_timeout=3.0,
+                   on_command=None, fallback_nearest=False, fallback_max_bearing=0.45):
+        """Turn in place to keep an enrolled guest centred in the camera.
+
+        Runs at 10 Hz until ``stop_event`` is set, ``duration`` seconds pass, or
+        the guest is not identified for ``lost_timeout`` seconds. Only rotates
+        (angular.z on /cmd_vel); never drives. Do not run while Nav2 is moving
+        the robot. Returns True if the guest was centred at least once.
+        """
+        if self._cmd_vel_publisher is None:
+            print("[GAZE] /cmd_vel publisher unavailable; start() the monitor first.")
+            return False
+        started = time.monotonic()
+        last_seen = started
+        centred = False
+        try:
+            while True:
+                now = time.monotonic()
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if duration is not None and now - started >= duration:
+                    break
+                with self._lock:
+                    fresh = now - self._fast_people_at <= 0.5
+                    people = list(self._fast_people) if fresh else []
+                    width = self._fast_image_width
+                    fx, cx = self._camera_fx, self._camera_cx
+                matches = [p for p in people if guest_id is not None and p.get("guest_id") == guest_id]
+                if not matches and fallback_nearest and people and width:
+                    # Guest not (yet) identified: look at the person nearest the
+                    # image centre, but never swing far to someone in the background.
+                    centre = cx if cx is not None else width / 2.0
+                    nearest = min(people, key=lambda p: abs(float(p.get("center_pixel_x", 0)) - centre))
+                    focal = fx or width / (2 * math.tan(math.radians(34.5)))
+                    if abs(math.atan2(float(nearest.get("center_pixel_x", 0)) - centre, focal)) <= fallback_max_bearing:
+                        matches = [nearest]
+                speed = 0.0
+                if len(matches) == 1 and width:
+                    last_seen = now
+                    if cx is None:
+                        cx = width / 2.0
+                    if fx is None:  # assume a ~69 degree horizontal field of view
+                        fx = width / (2 * math.tan(math.radians(34.5)))
+                    # Positive image offset is camera-right, which is negative robot yaw.
+                    bearing = math.atan2(float(matches[0]["center_pixel_x"]) - cx, fx)
+                    if abs(bearing) <= deadband:
+                        centred = True
+                    else:
+                        speed = max(min_speed, min(max_speed, gain * abs(bearing)))
+                        speed = -speed if bearing > 0 else speed
+                    status = f"bearing {math.degrees(bearing):+.1f} deg"
+                else:
+                    status = "ambiguous" if len(matches) > 1 else "not visible"
+                    if now - last_seen > lost_timeout:
+                        print(f"[GAZE] Lost {guest_id} for {lost_timeout:.0f}s; stopping.")
+                        break
+                self._publish_turn(speed)
+                if on_command is not None:
+                    on_command(speed, status)
+                time.sleep(0.1)
+        finally:
+            for _ in range(3):
+                self._publish_turn(0.0)
+        return centred
+
     def _on_description(self, message):
         with self._lock:
             self._description = message.data.strip()
@@ -444,8 +571,8 @@ class ReceptionistMonitor:
             self._identity_status[status["guest_id"]] = status
         self._identity_status_received.set()
 
-    def enroll_guest_identity(self, guest_id, timeout=35.0, tracker_id=None):
-        """Request an isolated multi-frame guest enrollment and wait for status."""
+    def start_enrollment(self, guest_id, timeout=35.0, tracker_id=None):
+        """Send an enrollment request without waiting; check it with enrollment_result()."""
         publisher = getattr(self, "_identity_command_publisher", None)
         if self._node is None or publisher is None:
             print("[VISION] ROS identity enrollment is unavailable.")
@@ -457,26 +584,52 @@ class ReceptionistMonitor:
         from std_msgs.msg import String
 
         request = String()
-        payload = {"action": "enroll", "guest_id": guest_id}
+        # The node gives up slightly before we do, so its failure reason arrives.
+        payload = {"action": "enroll", "guest_id": guest_id, "timeout": max(1.0, timeout - 2.0)}
         if tracker_id is not None:
             payload["tracker_id"] = int(tracker_id)
         request.data = json.dumps(payload)
+        if not self._wait_subscribed(publisher):
+            print("[VISION] The vision node is not listening for enrollment requests.")
+            return False
         publisher.publish(request)
+        return True
+
+    def enrollment_result(self, guest_id, timeout=0.0):
+        """Return True (enrolled), False (failed) or None (still running) for a started enrollment."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        while True:
             with self._lock:
                 status = self._identity_status.get(guest_id)
-            if status:
-                if status.get("status") == "enrolled":
-                    print(f"[VISION] Enrolled {guest_id}: {status.get('detail', '')}")
-                    return True
-                if status.get("status") == "failed":
-                    print(f"[VISION] Could not enroll {guest_id}: {status.get('detail', '')}")
-                    return False
-            self._identity_status_received.wait(min(0.5, max(0.0, deadline - time.monotonic())))
+            if status and status.get("status") == "enrolled":
+                print(f"[VISION] Enrolled {guest_id}: {status.get('detail', '')}")
+                return True
+            if status and status.get("status") == "failed":
+                print(f"[VISION] Could not enroll {guest_id}: {status.get('detail', '')}")
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            self._identity_status_received.wait(min(0.5, remaining))
             self._identity_status_received.clear()
-        print(f"[VISION] Timed out enrolling {guest_id}.")
-        return False
+
+    def enroll_guest_identity(self, guest_id, timeout=35.0, tracker_id=None):
+        """Request an isolated multi-frame guest enrollment and wait for status."""
+        if not self.start_enrollment(guest_id, timeout=timeout, tracker_id=tracker_id):
+            return False
+        result = self.enrollment_result(guest_id, timeout=timeout)
+        if result is None:
+            print(f"[VISION] Timed out enrolling {guest_id}.")
+            return False
+        return result
+
+    @staticmethod
+    def _wait_subscribed(publisher, timeout=5.0):
+        """A message published before ROS connects to the subscriber is silently lost."""
+        deadline = time.monotonic() + timeout
+        while publisher.get_subscription_count() == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return publisher.get_subscription_count() > 0
 
     def get_people(self):
         """Return fresh person identities from the latest vision snapshot."""
@@ -522,41 +675,66 @@ class ReceptionistMonitor:
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
         return False
 
-    def wait_for_guest_sitting(self, guest_id, selected_seat, timeout=20.0, confirm_duration=1.0):
-        """Confirm the enrolled guest sits in the seat offered before it is occluded."""
-        seat_box = selected_seat.get("bbox")
-        if not isinstance(seat_box, (list, tuple)) or len(seat_box) != 4:
-            print("[VISION] Cannot confirm seating: selected seat has no image bounds.")
-            return False
-        sx1, sy1, sx2, sy2 = (float(value) for value in seat_box)
-        seat_area = max(1.0, (sx2 - sx1) * (sy2 - sy1))
+    @staticmethod
+    def _overlap_ratio(box, seat_box):
+        """Fraction of the seat box covered by a person box."""
+        px1, py1, px2, py2 = (float(v) for v in box)
+        sx1, sy1, sx2, sy2 = (float(v) for v in seat_box)
+        overlap = max(0.0, min(sx2, px2) - max(sx1, px1)) * max(0.0, min(sy2, py2) - max(sy1, py1))
+        return overlap / max(1.0, (sx2 - sx1) * (sy2 - sy1))
+
+    @staticmethod
+    def _valid_box(box):
+        return isinstance(box, (list, tuple)) and len(box) == 4
+
+    def wait_for_guest_sitting(self, guest_id, selected_seat=None, timeout=20.0, confirm_duration=1.0,
+                               require_occupied=True):
+        """Confirm the enrolled guest is sitting.
+
+        With ``selected_seat`` the guest must overlap that seat; with None, any
+        visible chair counts (the rules score offering a free seat, not which
+        chair the guest finally picks). Without any visible chair a confident
+        sitting pose is enough, since the guest's body can hide the chair.
+        With ``require_occupied`` the chair under the guest must also be
+        marked occupied by the seat tracker, so the robot only moves on once
+        the seat itself agrees the guest has sat down.
+        """
         deadline = time.monotonic() + timeout
         sitting_since = None
         last_sequence = -1
         while time.monotonic() < deadline:
             with self._lock:
                 people = self._people
-                fresh = time.monotonic() - self._last_vision_message_at <= 2.0
+                seats = list(self._seats or [])
+                fresh = time.monotonic() - self._last_vision_message_at <= 4.0
                 sequence = self._vision_sequence
 
             if fresh and people is not None and sequence != last_sequence:
                 last_sequence = sequence
+                candidates = seats
+                if selected_seat is not None and self._valid_box(selected_seat.get("bbox")):
+                    candidates = [selected_seat]
+                    if require_occupied:  # use the latest status of that same chair
+                        candidates = [s for s in seats if s.get("id") == selected_seat.get("id")] or []
+                if require_occupied:
+                    candidates = [s for s in candidates if s.get("status", "").lower() == "occupied seat"]
+                seat_boxes = [seat["bbox"] for seat in candidates if self._valid_box(seat.get("bbox"))]
+                if require_occupied and not seat_boxes:
+                    sitting_since = None
+                    time.sleep(0.05)
+                    continue
                 guest_is_sitting = False
                 for person in people:
-                    person_box = person.get("bbox")
-                    if not isinstance(person_box, (list, tuple)) or len(person_box) != 4:
-                        continue
-                    px1, py1, px2, py2 = (float(value) for value in person_box)
-                    overlap = max(0.0, min(sx2, px2) - max(sx1, px1)) * max(
-                        0.0, min(sy2, py2) - max(sy1, py1)
-                    )
+                    box = person.get("bbox")
                     if (
-                        person.get("guest_id") == guest_id
-                        and person.get("identity_state") in ("TRACKING", "REID_RECOVERED")
-                        and person.get("posture") == "sitting"
-                        and float(person.get("pose_confidence", 0.0)) >= 0.35
-                        and overlap / seat_area >= 0.15
+                        not self._valid_box(box)
+                        or person.get("guest_id") != guest_id
+                        or person.get("identity_state") not in ("TRACKING", "REID_RECOVERED")
+                        or person.get("posture") != "sitting"
+                        or float(person.get("pose_confidence", 0.0)) < 0.35
                     ):
+                        continue
+                    if not seat_boxes or any(self._overlap_ratio(box, seat) >= 0.15 for seat in seat_boxes):
                         guest_is_sitting = True
                         break
                 if guest_is_sitting:
@@ -569,6 +747,126 @@ class ReceptionistMonitor:
 
             time.sleep(0.05)
         return False
+
+    def start_gaze(self, guest_id):
+        """Keep looking at the guest (or the person in front) in the background.
+
+        Used while talking, so the robot follows a guest who steps side to side.
+        Call stop_gaze() before any navigation: both send /cmd_vel.
+        """
+        self.stop_gaze()
+        stop = threading.Event()
+        thread = threading.Thread(
+            target=self.face_guest, args=(guest_id,),
+            kwargs={"stop_event": stop, "lost_timeout": float("inf"), "fallback_nearest": True},
+            daemon=True)
+        self._gaze = (stop, thread)
+        thread.start()
+
+    def stop_gaze(self):
+        gaze = getattr(self, "_gaze", None)
+        if gaze is not None:
+            gaze[0].set()
+            gaze[1].join(timeout=2.0)
+            self._gaze = None
+
+    def face_guest_once(self, guest_id, timeout=10.0, settle_s=0.6):
+        """Turn until the guest is centred and stays centred briefly, then stop."""
+        done = threading.Event()
+        centred_since = [None]
+
+        def on_command(speed, status):
+            if speed == 0.0 and status.startswith("bearing"):
+                if centred_since[0] is None:
+                    centred_since[0] = time.monotonic()
+                elif time.monotonic() - centred_since[0] >= settle_s:
+                    done.set()
+            else:
+                centred_since[0] = None
+
+        return self.face_guest(guest_id, duration=timeout, stop_event=done, on_command=on_command)
+
+    def guest_blocking_seats(self, guest_id):
+        """True when this guest stands in front of a chair (hiding it from the camera)."""
+        with self._lock:
+            people = list(self._people or [])
+            seats = list(self._seats or [])
+        for person in people:
+            box = person.get("bbox")
+            if person.get("guest_id") != guest_id or person.get("posture") == "sitting" or not self._valid_box(box):
+                continue
+            if any(self._valid_box(seat.get("bbox")) and self._overlap_ratio(box, seat["bbox"]) >= 0.30
+                   for seat in seats):
+                return True
+            # Standing close in the middle of the view also hides chairs behind.
+            distance = float(person.get("distance_meters") or 0.0)
+            if 0.0 < distance < 1.5:
+                return True
+        return False
+
+    def _wait_new_vision(self, messages=2, timeout=10.0):
+        """Wait for vision messages produced after now (e.g. after the robot turned)."""
+        with self._lock:
+            start = self._vision_sequence
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._vision_sequence - start >= messages:
+                    return True
+            time.sleep(0.05)
+        return False
+
+    def seat_bearing(self, seat):
+        """Robot yaw change (rad, + = left) that would centre this seat in the camera."""
+        with self._lock:
+            fx, cx = self._camera_fx, self._camera_cx
+        width = float(seat.get("image_width", 640))
+        if cx is None:
+            cx = width / 2.0
+        if fx is None:
+            fx = width / (2 * math.tan(math.radians(34.5)))
+        # Positive image offset is camera-right, which is negative robot yaw.
+        return -math.atan2(float(seat.get("center_pixel_x", cx)) - cx, fx)
+
+    def face_seat(self, seat, tolerance=0.06):
+        """Turn in place toward a seat (the robot's way of pointing at it).
+
+        Returns the free seat now nearest the image centre, or None when the
+        view after turning has no free seat (the caller can still say "in
+        front of me", since the robot now faces where the seat was).
+        """
+        turn = self.seat_bearing(seat)
+        if abs(turn) > tolerance and not self._spin_by(turn):
+            print("[SEAT] Could not turn toward the seat.")
+            return None
+        if abs(turn) > tolerance:
+            self._wait_new_vision(messages=2)
+        with self._lock:
+            seats = list(self._seats or [])
+        free = [s for s in seats if s.get("status", "").lower() == "empty seat"
+                and 0.0 < float(s.get("distance_meters", 0.0)) <= 5.0]
+        if not free:
+            return None
+        return min(free, key=lambda s: abs(self.seat_bearing(s)))
+
+    def scan_for_seat(self, step=0.6, settle_messages=2):
+        """Look left, then right, for a free seat when none is visible ahead.
+
+        Leaves the robot facing the view where a seat was found; otherwise
+        turns back to the original heading. Returns the seat or None.
+        """
+        turned = 0.0
+        for turn in (step, -2 * step):
+            if not self._spin_by(turn):
+                break
+            turned += turn
+            self._wait_new_vision(messages=settle_messages)
+            seat = self.get_available_seat(timeout=2.0)
+            if seat is not None:
+                return seat
+        if abs(turned) > 0.01:
+            self._spin_by(-turned)  # back to the start heading
+        return None
 
     def wait_for_guest_identities(self, guest_ids, timeout=20.0):
         """Require each logical guest to be visibly and uniquely identified."""
@@ -601,6 +899,8 @@ class ReceptionistMonitor:
 
         request = String()
         request.data = "describe_latest_frame"
+        if not self._wait_subscribed(self._describe_publisher):
+            return None
         self._describe_publisher.publish(request)
         if not self._description_received.wait(timeout):
             return None

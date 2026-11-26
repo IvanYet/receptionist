@@ -8,6 +8,7 @@ import threading
 import time
 import wave
 
+import numpy as np
 import pyaudio
 
 from robo_cup_robot.speech import speech_config as config
@@ -36,6 +37,8 @@ class Mouth:
             self.rate = 22050
             print("[MOUTH] Warning: Config not found. Using default 22050Hz.")
 
+        self._chime = self._make_chime(self.rate)
+
         # Load the voice once during startup rather than on every response.
         self._start_piper()
         atexit.register(self.close)
@@ -61,6 +64,33 @@ class Mouth:
                 output=True,
             )
         return self._stream
+
+    @staticmethod
+    def _make_chime(rate, volume=0.35):
+        """Rising two-tone "your turn" chime (660 Hz then 990 Hz) as int16 PCM."""
+        parts = []
+        for frequency, seconds in ((660, 0.12), (990, 0.18)):
+            t = np.arange(int(rate * seconds)) / rate
+            wave = np.sin(2 * np.pi * frequency * t) + 0.25 * np.sin(4 * np.pi * frequency * t)
+            fade = int(rate * 0.015)
+            wave[:fade] *= np.linspace(0, 1, fade)
+            wave[-fade:] *= np.linspace(1, 0, fade)
+            parts.append(wave)
+        audio = np.concatenate(parts)
+        audio = audio / np.max(np.abs(audio)) * volume
+        return (audio * 32767).astype(np.int16).tobytes()
+
+    def beep(self):
+        """Play the "you can talk now" chime and return once it has finished sounding."""
+        with self._lock:
+            stream = self._output_stream()
+            started = time.perf_counter()
+            stream.write(self._chime)
+            # write() can return before the audio has played; wait until the
+            # speaker is done so the recorder that starts next does not hear it.
+            duration = len(self._chime) / 2 / self.rate
+            remaining = duration + stream.get_output_latency() + 0.1 - (time.perf_counter() - started)
+            time.sleep(max(0.0, remaining))
 
     def speak(self, text, length_scale=1.0):
         self.speak_segments([(text, length_scale)])

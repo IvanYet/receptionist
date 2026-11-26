@@ -40,9 +40,26 @@ class OsnetEncoder:
         return normalized.transpose(2, 0, 1)
 
     def encode_batch(self, crops):
+        """Return one unit embedding per crop, or None for a crop too small to encode.
+
+        One small/partial bystander crop must not discard every other person's
+        embedding in the same frame.
+        """
         if not crops:
             return []
-        prepared = [self._prepare(crop) for crop in crops]
+        slots = []
+        for crop in crops:
+            try:
+                slots.append(self._prepare(crop))
+            except ValueError:
+                slots.append(None)
+        prepared = [item for item in slots if item is not None]
+        if not prepared:
+            return [None] * len(crops)
+        encoded = iter(self._encode_prepared(prepared))
+        return [None if item is None else next(encoded) for item in slots]
+
+    def _encode_prepared(self, prepared):
         batch_size = self.batch or len(prepared)
         embeddings = []
         for start in range(0, len(prepared), batch_size):
