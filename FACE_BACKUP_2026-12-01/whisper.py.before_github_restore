@@ -1,0 +1,55 @@
+from faster_whisper import WhisperModel
+import re
+import time
+from robo_cup_robot.speech import speech_config as config
+
+# Guards against Whisper inventing text from silence or noise (1 Dec): a near-silent
+# 1 s clip came back as "you you you ..." after a 9 s retry loop and the robot read it out.
+MAX_WORDS = 30          # a guest's answer to one question is never longer than this
+MAX_SAME_WORD = 4       # the same word this many times in a row is a decoding loop
+# 2 Dec: a real "No" came back as "No. No. No. No. No. No. No. No." and was dropped, so the
+# robot kept asking "yes or no?". A loop of only one yes/no word is kept as that word.
+YES_NO_WORDS = {"yes", "yeah", "yep", "yup", "no", "nope"}
+
+
+class Scribe:
+    def __init__(self):
+        self.model = WhisperModel(
+            config.WHISPER_MODEL,
+            device="cpu",
+            compute_type="int8",
+            local_files_only=True,
+        ) # Use the already-downloaded model without contacting Hugging Face at startup.
+
+    def listen(self, audio_file_path):
+        started = time.perf_counter()
+        prompt = config.SCRIBE_PROMPT # Replaces the hardcoded string
+        segments, _ = self.model.transcribe(
+            audio_file_path,
+            beam_size=config.WHISPER_BEAM_SIZE,
+            initial_prompt=prompt,
+            vad_filter=True,                   # skip silence/noise instead of transcribing it
+            temperature=0.0,                   # no slow retries at higher temperatures
+            condition_on_previous_text=False,  # one looping segment cannot feed the next
+        )
+        text = " ".join(segment.text.strip() for segment in segments).strip()
+        print(f"[TIMING] Whisper transcription: {time.perf_counter() - started:.2f}s")
+        cleaned = drop_hallucination(text)
+        if cleaned != text:
+            print(f"[SCRIBE] Ignored unusable transcript ({len(text.split())} words): {text[:80]!r}")
+        return cleaned
+
+
+def drop_hallucination(text):
+    """Return '' for transcripts that are a decoding loop or far too long for one answer."""
+    words = re.findall(r"[a-z']+", text.lower())
+    if len(words) > MAX_WORDS:
+        return ""
+    run = 1
+    for previous, word in zip(words, words[1:]):
+        run = run + 1 if word == previous else 1
+        if run >= MAX_SAME_WORD:
+            if set(words) == {word} and word in YES_NO_WORDS:
+                return word.capitalize() + "."
+            return ""
+    return text

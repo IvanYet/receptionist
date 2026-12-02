@@ -1,0 +1,25 @@
+{
+  "package": "WeiHeng_ROS2_Yellow_Face_Integration_v3_2_FAST_SHUTDOWN",
+  "version": "1.3.2",
+  "ros2_package": "weiheng_face_bridge",
+  "expression_topic": "/robot/face/expression",
+  "task_event_topic": "/robot/face/task_event",
+  "initial_expression": "sleep",
+  "idle_expression": "sleep",
+  "states": [
+    "smile",
+    "normal",
+    "sleep"
+  ],
+  "task_names": [
+    "receptionist",
+    "help_me_carry",
+    "restaurant"
+  ],
+  "animations": {
+    "sleep": "01e6ab38d63e8c832db4f350e29c0d632f368b48b8d83f96ed6475f2af0c7be3",
+    "normal": "a3351ec4569a8e29cd5d07b755901af33c3bb66e32637ca752d735a194f75c3a",
+    "smile": "160f7121323022e20d903a3cd2c61b042143804747299b77c33f3d53c7b9ca8c"
+  },
+  "shutdown": "tk_signal_wakeup_pipe_and_exec_shell"
+}

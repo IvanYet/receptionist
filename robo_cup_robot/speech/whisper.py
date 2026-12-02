@@ -11,9 +11,10 @@ class Scribe:
             local_files_only=True,
         ) # Use the already-downloaded model without contacting Hugging Face at startup.
 
-    def listen(self, audio_file_path):
+    def listen(self, audio_file_path, hint=config.SCRIBE_PROMPT):
+        """hint: words Whisper should expect for this question (config.SCRIBE_HINTS), or None."""
         started = time.perf_counter()
-        prompt = config.SCRIBE_PROMPT # Replaces the hardcoded string
+        prompt = hint
         segments, _ = self.model.transcribe(audio_file_path, beam_size=config.WHISPER_BEAM_SIZE, initial_prompt=prompt) # Replaces 5
         text = " ".join(segment.text.strip() for segment in segments).strip()
         print(f"[TIMING] Whisper transcription: {time.perf_counter() - started:.2f}s")

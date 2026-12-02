@@ -1,0 +1,239 @@
+--- FACE_BACKUP_2026-12-01/main.py	2026-12-01 17:43:52.050498628 +0800
++++ robo_cup_robot/task_manager/main.py	2026-12-01 20:28:57.256815329 +0800
+@@ -32,6 +32,96 @@
+     finally:
+         print(f"[TIMING] {label}: {time.perf_counter() - started:.2f}s")
+ 
++
++# FACE (1 Dec, additive): Wei Heng V3.2 yellow face on the mini screen (robo_cup_robot/face).
++# Fire-and-forget telemetry only: the task never waits for, or depends on, the face.
++_FACE = None               # set in main() to ReceptionistMonitor.face
++_FACE_TASK_ACTIVE = False  # True between start:receptionist and its terminal event
++_FACE_PROCESS = None
++
++
++def _face(expression=None, event=None):
++    global _FACE_TASK_ACTIVE
++    if event and event.startswith("start:"):
++        _FACE_TASK_ACTIVE = True
++    elif event:
++        _FACE_TASK_ACTIVE = False
++    if _FACE is not None:
++        _FACE(expression=expression, event=event)
++
++
++def _start_face():
++    """Start exactly one face process (skipped if one already runs or RECEPTIONIST_FACE=0)."""
++    import atexit
++    import subprocess
++    if os.environ.get("RECEPTIONIST_FACE", "1") == "0":
++        print("[FACE] Disabled (RECEPTIONIST_FACE=0)")
++        return None
++    running = subprocess.run(["pgrep", "-f", "weiheng_face_bridge.face_node"],
++                             capture_output=True, text=True).stdout.split()
++    if running:
++        print(f"[FACE] A face is already running (pid {' '.join(running)}); not starting another")
++        return None
++    helper = Path(__file__).resolve().parents[1] / "face_on_mini.py"
++    try:
++        process = subprocess.Popen(["/usr/bin/python3", str(helper)])
++    except Exception as exc:
++        print(f"[FACE] Could not start the face: {exc}")
++        return None
++    print(f"[FACE] Started the face display (pid {process.pid})")
++    atexit.register(_stop_face)
++    return process
++
++
++def _publish_face_event_fresh(event, wait_s=1.5):
++    """Publish one face task event from a new ROS context (used at exit only)."""
++    global _FACE_TASK_ACTIVE
++    _FACE_TASK_ACTIVE = False
++    try:
++        import rclpy
++        from rclpy.context import Context
++        from std_msgs.msg import String
++        context = Context()
++        rclpy.init(context=context)
++        node = rclpy.create_node("receptionist_face_exit", context=context)
++        publisher = node.create_publisher(String, "/robot/face/task_event", 10)
++        deadline = time.monotonic() + wait_s
++        while publisher.get_subscription_count() == 0 and time.monotonic() < deadline:
++            time.sleep(0.05)
++        publisher.publish(String(data=event))
++        time.sleep(0.3)  # let it leave before the context closes
++        node.destroy_node()
++        rclpy.shutdown(context=context)
++        print(f"[FACE] Sent {event} on exit")
++    except Exception as exc:
++        print(f"[FACE] Could not send {event} on exit: {exc}")
++
++
++def _stop_face():
++    """On exit (Ctrl+C or crash) mid-task: cancel:receptionist, then close the face."""
++    import signal
++    import subprocess
++    if _FACE_TASK_ACTIVE:
++        try:
++            import rclpy
++            ros_up = rclpy.ok()
++        except Exception:
++            ros_up = False
++        if ros_up:
++            _face(event="cancel:receptionist")
++            time.sleep(0.2)  # let the event leave before the face closes
++        else:
++            # Ctrl+C: rclpy's own SIGINT handler has already shut the task's ROS
++            # context down, so send the event over a fresh, short-lived one.
++            _publish_face_event_fresh("cancel:receptionist")
++    process = _FACE_PROCESS
++    if process is not None and process.poll() is None:
++        process.send_signal(signal.SIGINT)
++        try:
++            process.wait(timeout=3.0)
++        except subprocess.TimeoutExpired:
++            process.terminate()
++
+ def main():
+     print("--- SYSTEM STARTUP ---")
+     
+@@ -43,6 +133,10 @@
+     # This ROS node provides the Nav2 action client used by the receptionist flow.
+     receptionist_monitor = ReceptionistMonitor()
+     receptionist_monitor.start()
++    # FACE (1 Dec, additive): publishers live on the monitor's existing node.
++    global _FACE, _FACE_PROCESS
++    _FACE = getattr(receptionist_monitor, "face", None)
++    _FACE_PROCESS = _start_face()
+     # Optional standalone arm (navigation/src/receptionist_arm). Only publishes
+     # its supervision topics; the arm node alone owns the arm serial port.
+     if receptionist_monitor._node is not None:
+@@ -75,16 +169,20 @@
+     RoboCup scores each guest separately, so a failed step is reported and
+     skipped; it never ends the whole task.
+     """
++    _face(event="start:receptionist")  # FACE: wake word heard, the task starts -> smile
+     if receptionist_monitor is None:
+         mouth.speak("I cannot start the receptionist task because navigation is unavailable.")
++        _face(event="fail:receptionist")  # FACE
+         return
+ 
+     if not receptionist_monitor.wait_for_identity_ready(timeout=60.0):
+         mouth.speak("Guest identity vision is not ready. Please check the camera and OSNet model.")
++        _face(event="fail:receptionist")  # FACE
+         return
+ 
+     if not receptionist_monitor.wait_for_navigation(timeout=30.0):
+         mouth.speak("Navigation is not ready. Please check Nav2 and try again.")
++        _face(event="fail:receptionist")  # FACE
+         return
+     # The arm homes on its own right after startup (before the test clock runs).
+     # If it is somehow still homing, wait: it fails closed if the base moves.
+@@ -118,6 +216,8 @@
+             guests.append(guest)
+ 
+     introduce_guests(guests, mouth, receptionist_monitor)
++    # FACE: the last introduction has finished playing (speak() blocks) -> sleep.
++    _face(event="complete:receptionist")
+ 
+ 
+ def drive(receptionist_monitor, label, pose, retries=1):
+@@ -144,7 +244,9 @@
+             mouth.speak("I didn't hear you. What is your name?")
+             continue
+         try:
++            _face("normal")  # FACE: recording ended, transcribing -> loading
+             guest_text = timed("Transcribe receptionist response", scribe.listen, filename)
++            _face("smile")  # FACE: transcript ready
+             print(f"[RECEPTIONIST1 GUEST {guest_number}]: {guest_text}")
+             reply = task.respond(guest_text)
+             if reply:
+@@ -153,6 +255,7 @@
+                     recorder.calibrate()
+                 timed("Speak receptionist response", speak_receptionist_reply, mouth, reply)
+         except Exception as exc:
++            _face("smile")  # FACE: transcription/reply error, back to smiling before the retry
+             print(f"[RECEPTIONIST1 ERROR] {exc}")
+             recorder.calibrate()
+             mouth.speak("Sorry, could you please repeat that?")
+@@ -468,10 +571,13 @@
+             continue
+ 
+         try:
++            _face("normal")  # FACE: recording ended, transcribing -> loading
+             answer = timed(f"Transcribe {label}", scribe.listen, filename)
++            _face("smile")  # FACE: transcript ready
+             answer = answer.strip().strip(" \t\r\n.,!?;:")
+             answer = normalize_preference_answer(answer)
+         except Exception as exc:
++            _face("smile")  # FACE: transcription error, back to smiling before the retry
+             print(f"[RECEPTIONIST1] Could not transcribe {label}: {exc}")
+             mouth.speak("Sorry, could you repeat that?")
+             continue
+@@ -493,10 +599,13 @@
+                 continue
+ 
+             try:
++                _face("normal")  # FACE: recording ended, transcribing -> loading
+                 confirmation = timed(
+                     f"Transcribe {label} confirmation", scribe.listen, filename
+                 )
++                _face("smile")  # FACE: transcript ready
+             except Exception as exc:
++                _face("smile")  # FACE: transcription error, back to smiling before the retry
+                 print(f"[RECEPTIONIST1] Could not transcribe confirmation: {exc}")
+                 mouth.speak("Sorry, please answer yes or no.")
+                 continue
+--- FACE_BACKUP_2026-12-01/receptionist_monitor.py	2026-12-01 16:21:11.310855104 +0800
++++ robo_cup_robot/vision/receptionist_monitor.py	2026-12-01 20:02:08.149450660 +0800
+@@ -73,6 +73,10 @@
+             self._describe_publisher = self._node.create_publisher(
+                 String, "/robot/vision/describe_request", 10
+             )
++            # FACE (1 Dec, additive): Wei Heng V3.2 yellow face, see robo_cup_robot/face.
++            self._face_string = String
++            self.face_expression_pub = self._node.create_publisher(String, '/robot/face/expression', 10)
++            self.face_task_event_pub = self._node.create_publisher(String, '/robot/face/task_event', 10)
+             self._node.create_subscription(
+                 String, "/robot/vision/people_fast", self._on_people_fast, 10
+             )
+@@ -993,6 +997,16 @@
+         with self._lock:
+             return self._description
+ 
++    def face(self, expression=None, event=None):
++        """FACE (1 Dec, additive): fire-and-forget; the task never waits for the face."""
++        try:
++            if event:
++                self.face_task_event_pub.publish(self._face_string(data=event))
++            if expression:
++                self.face_expression_pub.publish(self._face_string(data=expression))
++        except Exception:
++            pass
++
+     def stop(self):
+         """Stop this subscriber without shutting down another ROS context."""
+         if self._executor is not None:
+--- FACE_BACKUP_2026-12-01/face_node.py.orig	2026-12-01 04:28:10.000000000 +0800
++++ robo_cup_robot/face/weiheng_face_bridge/face_node.py	2026-12-01 20:07:30.554310480 +0800
+@@ -136,11 +136,18 @@
+ 
+         def on_expression(self,msg):
+             accepted,detail=self.state.on_expression(msg.data)
+-            (self.get_logger().info if accepted else self.get_logger().warn)(detail)
++            # 1 Dec fix: one log call per severity (rclpy forbids changing severity at one call site)
++            if accepted:
++                self.get_logger().info(detail)
++            else:
++                self.get_logger().warn(detail)
+ 
+         def on_task_event(self,msg):
+             accepted,detail=self.state.on_task_event(msg.data)
+-            (self.get_logger().info if accepted else self.get_logger().warn)(detail)
++            if accepted:
++                self.get_logger().info(detail)
++            else:
++                self.get_logger().warn(detail)
+ 
+     node=None
+     try:

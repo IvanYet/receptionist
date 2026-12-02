@@ -120,7 +120,10 @@ class FakeMonitor:
     def wait_for_guest_sitting(self, guest_id, seat, timeout=20):
         return True
 
-    def face_guest_once(self, guest_id, timeout=10):
+    def match_people_to_guests(self, guest_ids, duration=2.0):
+        return {g: f"track_{g}" for g in guest_ids}
+
+    def face_guest_once(self, guest_id, timeout=10, track_id=None, start_deg=8.0):
         LOG.append(f"BASE face {guest_id}")
         return True
 
@@ -150,7 +153,7 @@ class FakeScribe:
     def __init__(self, answers):
         self.answers = list(answers)
 
-    def listen(self, filename):
+    def listen(self, filename, hint=None):
         text = self.answers.pop(0) if self.answers else ""
         LOG.append(f"  guest: {text}")
         return text
@@ -163,6 +166,7 @@ def run(name, answers, **monitor_kwargs):
     task.save_guest_record = lambda **kw: None
     task.scan_drinks = lambda: {"coffee": "left", "green tea": "center", "mineral water": "right"}
     task.ARM_POINT_HOLD_S = 0.0
+    task.VLM_PHOTO_SETTLE_S = 0.0
     task.load_host = lambda: {"name": "Jordan", "drink": "water", "interest": "football"}
     monitor = FakeMonitor(**monitor_kwargs)
     task.run_receptionist1(FakeRecorder(), FakeScribe(answers), FakeMouth(), monitor)
@@ -190,11 +194,12 @@ def main():
         check("enrollment runs in the background during the name chat",
               log.index("ENROLL start guest_1 (background)") < log.index("  guest: My name is Alex")),
         check("interest asked at the door for both guests",
-              text.count('SAY "What is your interest?"') == 2
-              and log.index('SAY "What is your interest?"') < log.index("NAV table")),
+              text.count('SAY "What is your interest?') == 2
+              and min(i for i, l in enumerate(log) if l.startswith('SAY "What is your interest?'))
+              < log.index("NAV table")),
         check("drinks scanned before turning to the guest; one turn",
               text.count("NAV table-backward") == 2 and "Your favorite drink, coffee, is on the left" in text
-              and "Your favorite drink, tea, is in the center" in text),
+              and "Your favorite drink, green tea, is in the center" in text),
         check("guest 1 described to guest 2 before the living room",
               'about Alex' in text and log.index([l for l in log if 'about Alex' in l][0])
               < len(log) - log[::-1].index("NAV seats") - 1),
@@ -215,7 +220,7 @@ def main():
               "VLM describe guest_1" not in text and 'SAY "Sam, this is Alex.' in text
               and "BASE face guest_1" not in text),
         check("unconfirmed interest/drink: nothing invented", 'SAY "Sam, this is Alex."' in text),
-        check("guest 2 still fully handled", 'SAY "Alex, this is Sam. Sam likes tea and is interested in chess."' in text),
+        check("guest 2 still fully handled", 'SAY "Alex, this is Sam. Sam likes green tea and is interested in chess."' in text),
     ]
     print(f"\n{sum(results)}/{len(results)} checks passed")
 

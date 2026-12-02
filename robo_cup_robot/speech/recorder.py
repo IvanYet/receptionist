@@ -56,6 +56,24 @@ class Recorder:
             calibrated_samples += len(data) // 2
         return np.frombuffer(b"".join(calibration_frames), dtype=np.int16)
 
+    def _loudest_above_noise_db(self, audio_np, noise_profile):
+        """dB above the room-noise RMS that the clip reaches for LOUDNESS_GATE_SECONDS in total.
+
+        Takes the N-th loudest 32 ms chunk (N chunks = LOUDNESS_GATE_SECONDS), so a single
+        knock or click is not enough; spoken words keep that level for several chunks.
+        """
+        def rms(samples):
+            samples = samples.astype(np.float64)
+            return float(np.sqrt(np.mean(samples * samples))) if len(samples) else 0.0
+        n = len(audio_np) // self.CHUNK * self.CHUNK
+        if n == 0:
+            return 0.0
+        levels = sorted((rms(chunk) for chunk in audio_np[:n].reshape(-1, self.CHUNK)), reverse=True)
+        needed = max(1, int(round(config.LOUDNESS_GATE_SECONDS * self.RATE / self.CHUNK)))
+        sustained = levels[min(needed, len(levels)) - 1]
+        noise = max(rms(noise_profile), 1.0)
+        return 20.0 * np.log10(max(sustained, 1.0) / noise)
+
     def calibrate(self):
         """Measure room noise before speaking a prompt, so the answer onset is kept."""
         print("[RECORDER] Quick noise calibration...")
@@ -100,7 +118,9 @@ class Recorder:
             with torch.inference_mode():
                 voice_prob = self.model(torch.from_numpy(audio_float32), 16000).item()
             
-            if voice_prob > config.VAD_THRESHOLD: # Replaces 0.5
+            if voice_prob > config.VAD_THRESHOLD and (
+                has_spoken or time.time() - start_time >= config.RECORD_IGNORE_START_S
+            ): # Replaces 0.5
                 has_spoken = True
                 silence_start = None
             else:
@@ -117,6 +137,15 @@ class Recorder:
         if len(frames) > 0:
             raw_audio = b''.join(frames)
             audio_np = np.frombuffer(raw_audio, dtype=np.int16)
+
+            # LOUDNESS GATE (2 Dec): only keep clips where someone actually spoke
+            # louder than the room. Checked on the raw audio, before the boost.
+            above_noise = self._loudest_above_noise_db(audio_np, noise_profile)
+            if above_noise < config.LOUDNESS_GATE_DB:
+                print(f"[RECORDER] Ignored quiet clip: {above_noise:.1f} dB above room noise for "
+                      f"{config.LOUDNESS_GATE_SECONDS}s (need {config.LOUDNESS_GATE_DB:.0f} dB)")
+                return None
+            print(f"[RECORDER] Speech level: {above_noise:.1f} dB above room noise")
             # 1st : noise reduction
             #logic : takes sample of bg noise and remove from the whole file
             cleanup_started = time.perf_counter()

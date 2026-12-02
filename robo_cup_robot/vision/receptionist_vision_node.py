@@ -197,6 +197,7 @@ class ReceptionistVisionNode(Node):
         self.face_encoder = None
         self.identity_ready = False
         self.last_identity_by_track = {}
+        self.last_scores_by_track = {}  # tracker ID -> {guest_id: similarity}, for joint matching
 
         # Task 1 needs the VLM for guest appearance capture. Set
         # RECEPTIONIST_VLM=0 to disable it explicitly.
@@ -838,6 +839,15 @@ class ReceptionistVisionNode(Node):
 
                     with self.identity_lock:
                         identity_observations = self.identity_manager.observe(observations, now)
+                        try:
+                            self.last_scores_by_track = {
+                                obs["track_id"]: self.identity_manager.similarity_to_guests(
+                                    obs["embedding"], obs["face"])
+                                for obs in observations
+                            }
+                        except Exception as exc:
+                            self.last_scores_by_track = {}
+                            self.get_logger().warning(f"Guest similarity failed: {exc}")
                     for item in identity_observations:
                         identity_by_track[item["track_id"]] = item
                     self.last_identity_by_track = dict(identity_by_track)
@@ -878,6 +888,7 @@ class ReceptionistVisionNode(Node):
                             "tracker_id": track_id,
                             "guest_id": identity_by_track.get(track_id, {}).get("guest_id"),
                             "identity_state": identity_by_track.get(track_id, {}).get("state", "UNENROLLED"),
+                            "guest_scores": self.last_scores_by_track.get(track_id, {}),
                             "center_pixel_x": (px1 + px2) / 2.0,
                         }
                         for px1, _, px2, _, track_id in raw_people
@@ -1030,6 +1041,11 @@ def main(args=None):
     ros_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
     ros_thread.start()
     last_preview_update = 0.0
+    # CAPTURE (1 Dec, optional): save accepted boxes when RECEPTIONIST_CAPTURE_DIR is set.
+    from robo_cup_robot.vision.capture import AcceptedCapture, capture_dir
+    capture = AcceptedCapture(capture_dir())
+    if capture.folder is not None:
+        node.get_logger().info(f"Saving accepted YOLO frames to {capture.folder}")
 
     while rclpy.ok():
         display_target = None
@@ -1047,9 +1063,10 @@ def main(args=None):
                 color = b_info["color"]
 
                 cv2.rectangle(display_target, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(display_target, label_text, (x1, max(20, y1 - 10)), 
+                cv2.putText(display_target, label_text, (x1, max(20, y1 - 10)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
 
+            capture.maybe_save(display_target, boxes_dict)  # CAPTURE (no-op unless enabled)
             cv2.imshow("Task 3: Precise Receptionist Stream", display_target)
             if (node.tuning_server is not None
                     and time.monotonic() - last_preview_update >= 0.2):

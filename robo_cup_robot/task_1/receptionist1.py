@@ -8,6 +8,13 @@ import ollama
 
 from robo_cup_robot.speech import speech_config as config
 
+# Words around a spoken name that are never the name itself (2 Dec keyword extraction).
+NAME_FILLER_WORDS = {
+    "hi", "hello", "hey", "there", "here", "uh", "um", "er", "erm", "well", "so", "okay", "ok",
+    "yes", "yeah", "no", "please", "thanks", "thank", "you", "nice", "to", "meet", "the",
+    "my", "name", "is", "call", "me", "good", "morning", "afternoon", "evening",
+}
+
 
 class Receptionist1:
     """Handle one guest's greeting and name confirmation.
@@ -169,17 +176,24 @@ class Receptionist1:
         """Extract a name from a natural answer without a fixed name list."""
         text = guest_text.strip().strip(" \t\r\n.,!?\"'")
         name_intro = re.search(
-            r"\b(?:my name is|i am|i'm|this is|it is|it's)\s+(.+)$",
+            r"\b(?:my name is|my name's|i am|i'm|call me|this is|it is|it's)\b[\s,.]*(.+)$",
             text,
             flags=re.IGNORECASE,
         )
         if name_intro:
-            text = name_intro.group(1)
+            # KEYWORD (2 Dec): the name is the clause right after the intro, so
+            # "I am Ivan, nice to meet you" -> "Ivan", not "Ivan nice to meet".
+            text = re.split(r"[.,!?;]", name_intro.group(1), maxsplit=1)[0]
 
         # Ignore a trailing clause if speech recognition includes more than the name.
         text = re.split(r"\b(?:and|but|because|i|we|you|he|she)\b", text, maxsplit=1, flags=re.IGNORECASE)[0]
         text = text.strip(" \t\r\n.,!?\"'")
-        words = re.findall(r"[A-Za-z][A-Za-z'’-]*", text)
+        # KEYWORD (2 Dec): drop greetings and fillers around the name
+        # ("Hi there, Ivan here" -> "Ivan", "Call me Ivan please" -> "Ivan").
+        words = [
+            word for word in re.findall(r"[A-Za-z][A-Za-z'’-]*", text)
+            if word.lower() not in NAME_FILLER_WORDS
+        ]
         if not words or len(words) > 4:
             return None
         return " ".join(words)

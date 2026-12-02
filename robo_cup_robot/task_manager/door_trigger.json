@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "min_distance_m": 0.5,
+  "max_distance_m": 1.8,
+  "hold_s": 2.0,
+  "center_fraction": 0.6,
+  "gap_s": 0.5
+}

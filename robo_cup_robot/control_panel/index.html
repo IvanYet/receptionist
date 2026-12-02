@@ -1,0 +1,673 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Receptionist Control</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #ffffff; --text: #1d2330; --muted: #667085; --line: #e2e5ea;
+    --accent: #2f6fde; --good: #1f9d55; --warn: #c98a04; --bad: #d64545; --code: #0f1420; --codetext: #d7dde8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11141a; --card: #1a1f28; --text: #e6e9ef; --muted: #98a2b3; --line: #2a313d;
+      --accent: #5b8ff0; --good: #3cc47c; --warn: #e3a72f; --bad: #ef6a6a; --code: #0b0e14; --codetext: #cfd6e2;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+           padding: 10px 20px; border-bottom: 1px solid var(--line); background: var(--card); }
+  header h1 { font-size: 17px; margin: 0; }
+  nav.tabs-main { display: flex; gap: 4px; margin-right: auto; margin-left: 12px; flex-wrap: wrap; }
+  nav.tabs-main button { border: none; background: none; padding: 8px 12px; border-radius: 7px; font-weight: 600; color: var(--muted); }
+  nav.tabs-main button.on { background: var(--bg); color: var(--text); }
+  #stopAll { background: var(--bad); color: #fff; border: none; font-weight: 800; padding: 9px 18px;
+             border-radius: 8px; letter-spacing: .05em; font-size: 15px; }
+  .badge { padding: 3px 10px; border-radius: 999px; font-weight: 600; font-size: 12px; background: var(--line); color: var(--text); }
+  .badge.good { background: color-mix(in srgb, var(--good) 20%, transparent); color: var(--good); }
+  .badge.warn { background: color-mix(in srgb, var(--warn) 22%, transparent); color: var(--warn); }
+  .badge.bad  { background: color-mix(in srgb, var(--bad) 20%, transparent); color: var(--bad); }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; padding: 16px 20px; }
+  main[hidden] { display: none; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+  section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; }
+  section h2 .step { display: inline-block; width: 20px; height: 20px; border-radius: 50%; background: var(--accent);
+                     color: #fff; text-align: center; line-height: 20px; margin-right: 6px; font-size: 11px; }
+  .wide { grid-column: 1 / -1; }
+  .span2 { grid-column: span 2; }
+  @media (max-width: 760px) { .span2 { grid-column: 1 / -1; } }
+  button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text);
+           padding: 7px 12px; border-radius: 7px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.danger { background: var(--bad); border-color: var(--bad); color: #fff; font-weight: 600; }
+  button.big { padding: 11px 16px; font-size: 15px; flex: 1; }
+  button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .grid2 { display: grid; grid-template-columns: auto 1fr auto; gap: 6px 12px; align-items: center; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--line); display: inline-block; }
+  .dot.good { background: var(--good); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+  .muted { color: var(--muted); }
+  .num { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .big-num { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  input[type=number], input[type=text], select { font: inherit; padding: 5px 7px; border: 1px solid var(--line);
+       border-radius: 6px; background: var(--bg); color: var(--text); }
+  input[type=number] { width: 80px; }
+  .meter { position: relative; height: 18px; border-radius: 9px; background: var(--line); overflow: hidden; margin: 6px 0; }
+  .meter > div { height: 100%; width: 0; background: var(--good); transition: width .12s linear; }
+  .callout { border-left: 3px solid var(--accent); padding: 8px 10px; background: var(--bg); border-radius: 6px; margin-top: 10px; }
+  .callout.bad { border-color: var(--bad); } .callout.good { border-color: var(--good); } .callout.warn { border-color: var(--warn); }
+  .tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+  .tabs button { padding: 5px 10px; font-size: 13px; }
+  pre { background: var(--code); color: var(--codetext); padding: 10px 12px; border-radius: 8px; height: 380px;
+        overflow: auto; margin: 0; font: 12px/1.4 ui-monospace, "SFMono-Regular", Menlo, monospace; white-space: pre-wrap; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { padding: 4px 6px 4px 0; vertical-align: middle; text-align: left; }
+  audio { height: 30px; width: 100%; }
+  .rec { display: grid; gap: 2px; margin-bottom: 6px; font-size: 12px; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .howto { font-size: 12.5px; color: var(--muted); margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line); }
+  .howto b { color: var(--text); }
+  .howto ul, .howto ol { margin: 4px 0 8px; padding-left: 18px; }
+  table.fix { margin: 6px 0; font-size: 12.5px; }
+  table.fix th { font-weight: 600; color: var(--text); }
+  .mapimg { width: 100%; border-radius: 8px; border: 1px solid var(--line); image-rendering: pixelated; background: #cdcdcd; }
+  .pad { display: grid; grid-template-columns: repeat(3, 64px); gap: 6px; justify-content: center; margin: 10px 0; user-select: none; }
+  .pad button { height: 54px; font-size: 20px; touch-action: none; }
+  .editor-wrap { overflow: auto; max-height: 560px; border: 1px solid var(--line); border-radius: 8px; background: #cdcdcd; }
+  #editCanvas { image-rendering: pixelated; cursor: crosshair; display: block; }
+  .legs td { font-size: 13px; }
+  .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+  .gallery img { width: 100%; border-radius: 6px; border: 1px solid var(--line); }
+  .events div { font: 12px/1.45 ui-monospace, Menlo, monospace; padding: 2px 0; border-bottom: 1px solid var(--line); }
+  .k-problem { color: var(--bad); } .k-guest, .k-heard { color: var(--accent); } .k-nav { color: var(--muted); }
+  @media (max-width: 520px) { main { padding: 12px; } header { padding: 10px 12px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Receptionist control</h1>
+  <nav class="tabs-main" id="mainTabs">
+    <button data-tab="run" class="on">Run</button>
+    <button data-tab="map">Map &amp; locations</button>
+    <button data-tab="mic">Mic</button>
+    <button data-tab="review">Review</button>
+  </nav>
+  <span class="muted">Map</span><span id="activeMapBadge" class="badge">…</span>
+  <span id="phase" class="badge">…</span>
+  <span id="taskstate" class="badge">…</span>
+  <button id="stopAll" title="Cancel every goal, stop the wheels and stop the task (base and Nav2 keep running)">STOP</button>
+</header>
+
+<!-- ============================== RUN ============================== -->
+<main id="tab-run">
+  <section>
+    <h2>Run</h2>
+    <div class="row">
+      <button id="startBtn" class="primary big">Start everything</button>
+      <button id="stopBtn" class="danger big">End everything</button>
+    </div>
+    <div class="row" style="margin-top:8px"><button id="startNavBtn">Start navigation only</button>
+      <span class="hint" style="margin:0">base + Nav2, for setting and testing locations</span></div>
+    <table id="procs" style="margin-top:8px"></table>
+    <div class="howto"><b>Start</b> stops anything still running first, then starts everything on the active map
+      (task 25 s later). <b>End</b> stops all of it, also parts started from a terminal. <b>STOP</b> (top right) only
+      halts the robot: goals cancelled, wheels stopped, task ended – base and Nav2 keep running.</div>
+  </section>
+
+  <section>
+    <h2>Health</h2>
+    <div class="grid2" id="health"></div>
+    <p class="hint" id="rosError"></p>
+    <div class="howto">A red light after Start = that part is not working: <b>End everything</b>, replug if needed,
+      <b>Start everything</b>.</div>
+  </section>
+
+  <section>
+    <h2>Door trigger (guest arriving)</h2>
+    <div class="row">
+      <button id="goBtn" class="primary">Start task (go to door)</button>
+      <button id="guestHereBtn">Guest is here</button>
+    </div>
+    <div class="row" style="justify-content:space-between;margin-top:12px">
+      <div><div class="muted">Nearest person in front</div><div class="big-num" id="doorDist">–</div></div>
+      <div style="text-align:right"><div class="muted">In range</div><div class="num" id="doorHeld">–</div></div>
+    </div>
+    <div class="meter"><div id="doorBar"></div></div>
+    <table id="doorSettings" style="margin-top:6px"></table>
+    <div class="row" style="margin-top:8px">
+      <label><input type="checkbox" id="doorEnabled"> wait for a guest at the door</label>
+      <button id="saveDoor">Save</button><span class="hint" id="doorMsg"></span>
+    </div>
+    <div class="howto"><b>How it works:</b> “Hey Jarvis” or <i>Start task</i> sends the robot to the door. There it
+      waits until someone stands in front of it, inside the range, for the hold time – the guest arriving. For guest 2
+      it waits for a <i>new</i> person. Changes apply at once. Passers-by trigger it → raise the hold time or lower the
+      farthest distance. <i>Guest is here</i> skips the wait.</div>
+  </section>
+
+  <section>
+    <h2>Robot position</h2>
+    <div class="row" style="justify-content:space-between">
+      <div><div class="muted">Scan matches map</div><div class="big-num" id="fit">–</div></div>
+      <div style="text-align:right"><div class="muted">AMCL pose</div><div class="num" id="pose">–</div></div>
+    </div>
+    <div class="callout" id="fitNote">Set the pose before starting the task.</div>
+    <p class="muted" style="margin:12px 0 6px">The robot is at…</p>
+    <div class="row" id="presets"></div>
+    <p class="muted" style="margin:12px 0 6px">…or a custom pose</p>
+    <div class="row">
+      x <input type="number" id="px" step="0.05"> y <input type="number" id="py" step="0.05">
+      yaw° <input type="number" id="pyaw" step="5"> <button id="customPose">Set</button>
+    </div>
+    <div class="howto"><b>Use after every Start</b>, before the task: tap where the robot is standing (or 2D Pose
+      Estimate in RViz). Wait for the % to turn green (about 45 % or more).</div>
+  </section>
+</main>
+
+<!-- ============================== MAP & LOCATIONS ============================== -->
+<main id="tab-map" hidden>
+  <section class="span2">
+    <h2><span class="step">1</span>Mapping</h2>
+    <div class="row">
+      <button id="startMapping" class="primary">Start mapping</button>
+      <span class="hint" style="margin:0">fresh launch: base + mapping (slam_toolbox) + RViz</span>
+    </div>
+    <div class="row" style="align-items:flex-start;margin-top:10px;gap:16px">
+      <div style="flex:2;min-width:260px"><img id="mapImg" class="mapimg" alt="map"></div>
+      <div style="flex:1;min-width:220px">
+        <div class="muted">Drive the robot (hold, or keys W A S D / arrows)</div>
+        <div class="pad">
+          <span></span><button data-d="1,0">▲</button><span></span>
+          <button data-d="0,1">◀</button><button data-d="0,0">■</button><button data-d="0,-1">▶</button>
+          <span></span><button data-d="-1,0">▼</button><span></span>
+        </div>
+        <div class="row">speed <input type="range" id="speed" min="0.2" max="1" step="0.1" value="0.6" style="flex:1">
+          <span id="speedTxt" class="num"></span></div>
+        <p class="muted" style="margin:14px 0 6px">Save the map</p>
+        <div class="row"><input type="text" id="mapName" placeholder="receptionist_map_v6" style="flex:1">
+          <button id="saveMapBtn" class="primary">Save map</button></div>
+        <label class="hint"><input type="checkbox" id="makeActive" checked> use it as the active map</label>
+        <div class="hint" id="mapMsg"></div>
+      </div>
+    </div>
+    <div class="howto"><b>When:</b> new venue, or the room changed. Drive slowly, close loops (come back to where you
+      started), keep people out of the way. Watch the map grow, then Save. A new map needs its <b>locations saved
+      again</b> (step 4).</div>
+  </section>
+
+  <section class="wide">
+    <h2><span class="step">2</span>Edit map</h2>
+    <div class="row">
+      <select id="editSelect"></select><button id="loadEdit">Load</button>
+      <span class="muted" style="margin-left:8px">Paint:</span>
+      <button class="tool on" data-v="0">Wall</button><button class="tool" data-v="254">Free</button>
+      <button class="tool" data-v="205">Unknown</button>
+      brush <input type="range" id="brush" min="1" max="15" value="3"> <span id="brushTxt" class="num"></span>
+      zoom <input type="range" id="zoom" min="1" max="8" value="3">
+      <button id="undoEdit">Undo</button><button id="saveEdit" class="primary">Save edits</button>
+      <span class="hint" id="editMsg"></span>
+    </div>
+    <div class="editor-wrap" style="margin-top:8px"><canvas id="editCanvas" width="10" height="10"></canvas></div>
+    <div class="howto"><b>When:</b> walls doubled or crooked, people/chairs mapped as walls, or areas the robot must
+      avoid. Black = wall, white = free, grey = unknown. Saving keeps the old file in control_panel/backups; restart
+      (Start) to use it.</div>
+  </section>
+
+  <section>
+    <h2><span class="step">3</span>Active map</h2>
+    <div class="row"><select id="mapSelect" style="flex:1"></select><button id="setActiveMap">Use this map</button></div>
+    <div class="hint" id="activeMsg"></div>
+    <div class="howto"><b>When:</b> after saving or switching maps. Takes effect at the next <b>Start</b> (Nav2 loads it
+      then). Each map keeps its own locations.</div>
+  </section>
+
+  <section class="span2">
+    <h2><span class="step">4</span>Locations on <span id="locMapName"></span></h2>
+    <img id="locMapImg" class="mapimg" alt="map with locations">
+    <table id="locTable" style="margin-top:8px"></table>
+    <div class="hint" id="locMsg"></div>
+    <div class="howto"><b>How:</b> <b>Start navigation only</b> (Run tab) → set the robot position → drive the robot to
+      the spot, facing the way it should face there (door: facing the entrance; table: facing the drinks; seats:
+      facing the chairs) → <b>Save here</b>. Needs the scan to match the map (≥35 %). The task uses them from the next
+      Start.</div>
+  </section>
+
+  <section>
+    <h2><span class="step">5</span>Test</h2>
+    <button id="rehearsal" class="primary big" style="width:100%">Full rehearsal</button>
+    <p class="hint">start → door → table → seats → door → start, like the task, without talking.</p>
+    <table class="legs" id="legs"></table>
+    <div class="hint" id="jobMsg"></div>
+    <div class="howto"><b>When:</b> after saving locations, and before every real run. Each drive should be ✓ and
+      take under ~20 s. <b>STOP</b> ends it at any time.</div>
+  </section>
+</main>
+
+<!-- ============================== MIC ============================== -->
+<main id="tab-mic" hidden>
+  <section>
+    <h2>Microphone</h2>
+    <div class="row" style="justify-content:space-between">
+      <span class="muted">Live level (ReSpeaker)</span><span class="num" id="level">–</span>
+    </div>
+    <div class="meter"><div id="meterBar"></div></div>
+    <p class="hint">Quiet room should sit near −55 dBFS or lower.</p>
+    <div class="row" style="margin-top:10px">
+      <button id="checkBtn" class="primary">Voice check (8 s)</button>
+      <button id="speechBtn">Run speech test</button>
+    </div>
+    <div class="callout" id="checkOut">Voice check: stay quiet for 3 s, then say a sentence for 5 s.</div>
+    <div class="howto">
+      <b>Voice check – use when:</b> new room, before a run, or after changing settings. Good = green, <i>accepted</i>,
+      right words. <i>IGNORED</i> → speak louder / closer, or lower Gate dB. Wrong words → too much noise.<br>
+      <b>Speech test – use when:</b> the robot mishears or ignores answers (End everything first). Results in the
+      speech_test log, answers in Recordings.
+    </div>
+  </section>
+
+  <section>
+    <h2>Mic settings</h2>
+    <table id="settings"></table>
+    <div class="row" style="margin-top:8px"><button id="saveSettings">Save</button><span class="hint" id="settingsMsg"></span></div>
+    <div class="howto">
+      <b>Use only when</b> the speech test or a run shows a problem. Change <b>one</b> number:
+      <table class="fix">
+        <tr><th>Problem</th><th>Change</th><th>To</th></tr>
+        <tr><td>Ignores real answers</td><td>Gate dB</td><td>6</td></tr>
+        <tr><td>Hears words when nobody spoke</td><td>Gate dB</td><td>10</td></tr>
+        <tr><td>Ignores short “yes” / “no”</td><td>Gate seconds</td><td>0.2</td></tr>
+        <tr><td>Cuts people off mid-sentence</td><td>Silence</td><td>1.2</td></tr>
+        <tr><td>“Hey Jarvis” doesn't work</td><td>Gain</td><td>2.5</td></tr>
+        <tr><td>Recordings run the full 10 s</td><td>Longest recording</td><td>6</td></tr>
+      </table>
+      Then: Save → speech test → <i>Start everything</i>. Undo: type the old value back and Save.
+    </div>
+  </section>
+
+  <section>
+    <h2>Recordings</h2>
+    <div id="recs" class="muted">None yet.</div>
+  </section>
+</main>
+
+<!-- ============================== REVIEW ============================== -->
+<main id="tab-review" hidden>
+  <section>
+    <h2>Host details</h2>
+    <table>
+      <tr><td>Name</td><td><input type="text" id="hostName"></td></tr>
+      <tr><td>Favourite drink</td><td><input type="text" id="hostDrink"></td></tr>
+      <tr><td>Interest</td><td><input type="text" id="hostInterest"></td></tr>
+    </table>
+    <div class="row" style="margin-top:8px"><button id="saveHost" class="primary">Save</button><span class="hint" id="hostMsg"></span></div>
+    <div class="howto"><b>When:</b> before each run, with what the referees announce about the host. Used for the
+      host's shared-interest line and when only one guest is introduced. Next Start uses it.</div>
+  </section>
+
+  <section class="span2">
+    <h2>Last run</h2>
+    <div class="row" id="reviewCounts"></div>
+    <div class="events" id="reviewEvents" style="max-height:420px;overflow:auto;margin-top:8px"></div>
+    <div class="howto"><b>Blue</b> = what guests said / what the robot heard, <b>red</b> = problems, grey = drive
+      times. From the task log of the last Start (panel-started runs only).</div>
+  </section>
+
+  <section class="wide">
+    <h2>YOLO captures (today)</h2>
+    <div class="gallery" id="gallery"></div>
+  </section>
+</main>
+
+<!-- ============================== LOGS (all tabs) ============================== -->
+<main>
+  <section class="wide">
+    <h2>Logs</h2>
+    <div class="row" style="justify-content:space-between">
+      <div class="tabs" id="logTabs"></div>
+      <label class="muted"><input type="checkbox" id="follow" checked> follow</label>
+    </div>
+    <pre id="logBox"></pre>
+    <p class="hint">Chat with Claude about the robot: use the Claude app (Remote Control) – this page only drives the robot.</p>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const api = (path, body) => fetch(path, body === undefined ? {} : {
+  method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}).then(r => r.json());
+let S = {};   // last status
+let currentTab = "run";
+
+// ---------- tabs
+document.querySelectorAll("#mainTabs button").forEach(b => b.onclick = () => {
+  currentTab = b.dataset.tab;
+  document.querySelectorAll("#mainTabs button").forEach(x => x.classList.toggle("on", x === b));
+  ["run", "map", "mic", "review"].forEach(t => $("tab-" + t).hidden = t !== currentTab);
+  if (currentTab === "map") { loadMaps(); refreshMaps(); }
+  if (currentTab === "review") { loadHost(); loadReview(); }
+  if (currentTab === "mic") loadSettings();
+});
+
+// ---------- run
+$("startBtn").onclick = () => { if (confirm("Start everything? Anything still running is stopped first.")) api("/api/start", {mode: "task"}); };
+$("startNavBtn").onclick = () => { if (confirm("Start navigation only (base + Nav2)? Anything running is stopped first.")) api("/api/start", {mode: "nav"}); };
+$("stopBtn").onclick = () => { if (confirm("End everything?")) api("/api/stop", {}); };
+$("stopAll").onclick = () => api("/api/stop_motion", {task: true});
+
+const EXPECT = {scan: [10, "LiDAR /scan"], odom: [15, "Wheels /odom"], camera: [15, "Camera"], people: [5, "Vision people"]};
+function rateClass(v, want) { return v >= want * 0.7 ? "good" : v > 0 ? "warn" : "bad"; }
+
+function render(s) {
+  S = s;
+  const ph = $("phase"); ph.textContent = s.phase + (s.mode ? " · " + ({task: "everything", nav: "navigation", mapping: "mapping"}[s.mode]) : "");
+  ph.className = "badge " + ({running: "good", starting: "warn", stopping: "warn"}[s.phase] || "");
+  const ts = $("taskstate"); ts.textContent = "task: " + s.task;
+  ts.className = "badge " + (s.task.startsWith("READY") ? "good" : s.task.startsWith("running") || s.task.startsWith("waiting") ? "warn"
+                 : s.task.startsWith("exited") ? "bad" : "");
+  $("activeMapBadge").textContent = s.active_map;
+  $("procs").innerHTML = Object.entries(s.processes).map(([n, st]) =>
+    `<tr><td><span class="dot ${st.startsWith("running") ? "good" : st.startsWith("exited") ? "bad" : ""}"></span> ${n}</td>
+     <td class="muted" style="text-align:right">${st}</td></tr>`).join("") +
+    `<tr><td><span class="dot ${s.speech_test === "running" ? "good" : ""}"></span> speech test</td>
+     <td class="muted" style="text-align:right">${s.speech_test}</td></tr>`;
+  $("health").innerHTML = Object.entries(EXPECT).map(([k, [want, label]]) => {
+    const v = s.rates[k] ?? 0;
+    return `<span class="dot ${rateClass(v, want)}"></span><span>${label}</span><span class="num">${v} Hz</span>`;
+  }).join("");
+  $("rosError").textContent = s.ros_error || "";
+  $("pose").textContent = s.pose ? `x ${s.pose.x}  y ${s.pose.y}  ${s.pose.yaw_deg}°` : "–";
+  const fit = s.fit;
+  $("fit").textContent = fit == null ? "–" : fit + " %";
+  const note = $("fitNote");
+  if (fit == null) { note.className = "callout"; note.textContent = s.mapping ? "Mapping: no fit while building a map." : "No scan or no map frame yet: set the pose, or wait for the LiDAR."; }
+  else if (fit >= 45) { note.className = "callout good"; note.textContent = "Good: the LiDAR lines up with the map."; }
+  else if (fit >= 30) { note.className = "callout warn"; note.textContent = "So-so: check the green arrows in RViz before starting."; }
+  else { note.className = "callout bad"; note.textContent = "Poor fit: the robot is probably not where Nav2 thinks. Set the pose again."; }
+  const lvl = s.mic_level;
+  $("level").textContent = lvl == null ? "–" : lvl + " dBFS";
+  $("meterBar").style.width = (lvl == null ? 0 : Math.max(0, Math.min(100, (lvl + 70) / 70 * 100))) + "%";
+  $("meterBar").style.background = lvl > -6 ? "var(--bad)" : lvl > -40 ? "var(--good)" : "var(--warn)";
+  renderCheck(s.mic_check);
+  renderDoor(s.door);
+  renderJob(s.job);
+  $("speechBtn").textContent = s.speech_test === "running" ? "Stop speech test" : "Run speech test";
+  $("speechBtn").dataset.running = s.speech_test;
+  const busy = s.phase === "starting" || s.phase === "stopping";
+  $("startBtn").disabled = $("startNavBtn").disabled = $("startMapping").disabled = busy;
+  $("stopBtn").disabled = s.phase === "stopping";
+}
+
+// ---------- door trigger
+let doorFilled = false;
+function renderDoor(d) {
+  if (!d) return;
+  const st = d.settings;
+  $("doorDist").textContent = d.nearest_m == null ? "nobody" : d.nearest_m.toFixed(2) + " m";
+  $("doorHeld").textContent = `${d.held_s} / ${st.hold_s} s`;
+  $("doorBar").style.width = Math.min(100, d.held_s / st.hold_s * 100) + "%";
+  $("doorBar").style.background = d.would_trigger ? "var(--good)" : d.in_range ? "var(--warn)" : "var(--line)";
+  if (!doorFilled) {
+    doorFilled = true;
+    $("doorEnabled").checked = st.enabled !== false;
+    $("doorSettings").innerHTML = Object.entries(d.fields).map(([k, [lo, hi, label]]) =>
+      `<tr><td>${label}</td><td style="text-align:right"><input type="number" data-k="${k}" value="${st[k]}"
+       min="${lo}" max="${hi}" step="0.1"></td></tr>`).join("");
+  }
+}
+$("saveDoor").onclick = () => {
+  const body = {enabled: $("doorEnabled").checked};
+  document.querySelectorAll("#doorSettings input").forEach(i => body[i.dataset.k] = i.value);
+  api("/api/door_trigger", body).then(r => { $("doorMsg").textContent = r.ok ? "Saved – used straight away." : r.message; });
+};
+$("goBtn").onclick = () => api("/api/task_command", {command: "go"}).then(r => { if (!r.ok) alert("Could not send (ROS not ready)"); });
+$("guestHereBtn").onclick = () => api("/api/task_command", {command: "guest_here"});
+
+// ---------- position presets (from the active map's locations)
+function loadPresets() {
+  api("/api/poses").then(poses => {
+    $("presets").innerHTML = "";
+    for (const [name, p] of Object.entries(poses)) {
+      const b = document.createElement("button");
+      b.textContent = name; b.title = `x ${p.x}, y ${p.y}, yaw ${(p.yaw * 180 / Math.PI).toFixed(0)}°`;
+      b.onclick = () => api("/api/pose", {preset: name});
+      $("presets").appendChild(b);
+    }
+    if (!Object.keys(poses).length) $("presets").innerHTML = '<span class="hint">No locations saved for this map yet (Map & locations, step 4).</span>';
+  });
+}
+$("customPose").onclick = () => api("/api/pose", {x: $("px").value || 0, y: $("py").value || 0, yaw_deg: $("pyaw").value || 0});
+loadPresets();
+
+// ---------- mapping + driving
+$("startMapping").onclick = () => { if (confirm("Start mapping? Everything running is stopped first (fresh launch).")) api("/api/start", {mode: "mapping"}); };
+const speedVal = () => parseFloat($("speed").value);
+$("speedTxt").textContent = speedVal();
+$("speed").oninput = () => $("speedTxt").textContent = speedVal();
+let driveDir = [0, 0], driveTimer = null;
+function sendDrive() {
+  const [l, a] = driveDir;
+  api("/api/drive", {lin: l * 0.2 * speedVal(), ang: a * 0.6 * speedVal()});
+}
+function startDrive(l, a) {
+  driveDir = [l, a]; sendDrive();
+  clearInterval(driveTimer);
+  if (l || a) driveTimer = setInterval(sendDrive, 150);
+}
+function stopDrive() { clearInterval(driveTimer); driveTimer = null; driveDir = [0, 0]; api("/api/drive", {lin: 0, ang: 0}); }
+document.querySelectorAll(".pad button").forEach(b => {
+  const [l, a] = b.dataset.d.split(",").map(Number);
+  b.onpointerdown = e => { e.preventDefault(); if (!l && !a) stopDrive(); else startDrive(l, a); };
+  b.onpointerup = b.onpointerleave = b.onpointercancel = () => { if (l || a) stopDrive(); };
+});
+const KEYS = {ArrowUp: [1, 0], w: [1, 0], ArrowDown: [-1, 0], s: [-1, 0], ArrowLeft: [0, 1], a: [0, 1], ArrowRight: [0, -1], d: [0, -1]};
+document.addEventListener("keydown", e => {
+  if (currentTab !== "map" || e.repeat || ["INPUT", "SELECT"].includes(document.activeElement.tagName)) return;
+  const k = KEYS[e.key]; if (k) { e.preventDefault(); startDrive(...k); }
+});
+document.addEventListener("keyup", e => { if (KEYS[e.key] && driveTimer) stopDrive(); });
+window.addEventListener("blur", () => { if (driveTimer) stopDrive(); });
+
+$("saveMapBtn").onclick = () => {
+  const name = $("mapName").value.trim();
+  $("mapMsg").textContent = "Saving…";
+  api("/api/map/save", {name, make_active: $("makeActive").checked}).then(r => {
+    $("mapMsg").textContent = r.ok ? `Saved ${name}.` + ($("makeActive").checked ? " It is now the active map – save its locations (step 4)." : "") : r.message;
+    loadMaps();
+  });
+};
+
+let mapTick = 0;
+function refreshMaps() {
+  const t = Date.now();
+  $("mapImg").src = "/api/map.png?which=auto&t=" + t;
+  $("locMapImg").src = "/api/map.png?which=static&t=" + t;
+}
+
+// ---------- maps, locations, active map
+const LOC_HELP = {start: "where the robot starts", door: "facing the entrance", table: "facing the drinks", seats: "facing the chairs"};
+function loadMaps() {
+  api("/api/maps").then(m => {
+    const opts = m.maps.map(n => `<option ${n === m.active ? "selected" : ""}>${n}</option>`).join("");
+    $("mapSelect").innerHTML = opts; $("editSelect").innerHTML = opts;
+    $("locMapName").textContent = m.active;
+    $("locTable").innerHTML = "<tr><th>Location</th><th>Saved</th><th></th></tr>" + ["start", "door", "table", "seats"].map(n => {
+      const p = m.locations[n];
+      const v = p ? `x ${p.x.toFixed(2)}, y ${p.y.toFixed(2)}, ${(p.yaw * 180 / Math.PI).toFixed(0)}°` : '<span class="muted">not saved</span>';
+      return `<tr><td><b>${n}</b><div class="hint" style="margin:0">${LOC_HELP[n]}</div></td><td class="num">${v}</td>
+        <td style="text-align:right;white-space:nowrap"><button data-save="${n}">Save here</button>
+        <button data-go="${n}" ${p ? "" : "disabled"}>Go there</button></td></tr>`;
+    }).join("");
+    document.querySelectorAll("[data-save]").forEach(b => b.onclick = () => saveLoc(b.dataset.save, false));
+    document.querySelectorAll("[data-go]").forEach(b => b.onclick = () => goto([b.dataset.go], "go to " + b.dataset.go));
+    loadPresets();
+  });
+}
+function saveLoc(name, force) {
+  api("/api/location/save", {name, force}).then(r => {
+    if (r.ok) { $("locMsg").textContent = `Saved ${name}: x ${r.pose.x}, y ${r.pose.y}`; loadMaps(); refreshMaps(); }
+    else if (r.message.includes("save anyway") && confirm(r.message + "\n\nSave anyway?")) saveLoc(name, true);
+    else $("locMsg").textContent = r.message;
+  });
+}
+function goto(stops, label) {
+  api("/api/goto", {stops, label}).then(r => { $("jobMsg").textContent = r.ok ? "" : r.message; });
+}
+$("rehearsal").onclick = () => goto(["start", "door", "table", "seats", "door", "start"], "full rehearsal");
+$("setActiveMap").onclick = () => api("/api/map/active", {name: $("mapSelect").value}).then(r => {
+  $("activeMsg").textContent = r.ok ? "Active map changed – press Start (Run tab) to load it." : r.message; loadMaps(); });
+
+function renderJob(j) {
+  if (!j || !j.name) return;
+  $("legs").innerHTML = `<tr><th colspan="3">${j.name}${j.running ? " – running" : ""}</th></tr>` + j.legs.map(l =>
+    `<tr><td>→ ${l.to}</td><td>${l.status === "ok" ? "✓" : l.status === "driving" ? "…" : l.status === "waiting" ? "" : "✗ " + l.status}</td>
+     <td class="num" style="text-align:right">${l.seconds == null ? "" : l.seconds + " s"}</td></tr>`).join("");
+  if (!j.running && j.message && j.message !== "finished") $("jobMsg").textContent = j.message;
+}
+
+// ---------- map editor
+const ed = {name: null, w: 0, h: 0, data: null, undo: [], value: 0};
+const cv = $("editCanvas"), ctx = cv.getContext("2d");
+function drawEditor() {
+  const z = parseInt($("zoom").value);
+  cv.width = ed.w * z; cv.height = ed.h * z;
+  const img = ctx.createImageData(ed.w, ed.h);
+  for (let i = 0; i < ed.data.length; i++) { const v = ed.data[i]; img.data.set([v, v, v, 255], i * 4); }
+  const tmp = document.createElement("canvas"); tmp.width = ed.w; tmp.height = ed.h;
+  tmp.getContext("2d").putImageData(img, 0, 0);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(tmp, 0, 0, cv.width, cv.height);
+}
+$("loadEdit").onclick = () => {
+  api("/api/map/raw?name=" + encodeURIComponent($("editSelect").value)).then(r => {
+    if (r.ok === false) { $("editMsg").textContent = r.message; return; }
+    ed.name = r.name; ed.w = r.width; ed.h = r.height; ed.undo = [];
+    ed.data = Uint8Array.from(atob(r.data), c => c.charCodeAt(0));
+    $("editMsg").textContent = `${r.name}: ${r.width}×${r.height}`; drawEditor();
+  });
+};
+document.querySelectorAll(".tool").forEach(b => b.onclick = () => {
+  ed.value = parseInt(b.dataset.v); document.querySelectorAll(".tool").forEach(x => x.classList.toggle("on", x === b)); });
+$("brushTxt").textContent = $("brush").value;
+$("brush").oninput = () => $("brushTxt").textContent = $("brush").value;
+$("zoom").oninput = () => { if (ed.data) drawEditor(); };
+let painting = false;
+function paintAt(e) {
+  const z = parseInt($("zoom").value), r = cv.getBoundingClientRect();
+  const cx = Math.floor((e.clientX - r.left) / z), cy = Math.floor((e.clientY - r.top) / z);
+  const b = parseInt($("brush").value), half = Math.floor(b / 2);
+  ctx.fillStyle = `rgb(${ed.value},${ed.value},${ed.value})`;
+  for (let y = cy - half; y < cy - half + b; y++) for (let x = cx - half; x < cx - half + b; x++) {
+    if (x < 0 || y < 0 || x >= ed.w || y >= ed.h) continue;
+    ed.data[y * ed.w + x] = ed.value;
+  }
+  ctx.fillRect((cx - half) * z, (cy - half) * z, b * z, b * z);
+}
+cv.onpointerdown = e => { if (!ed.data) return; ed.undo.push(ed.data.slice()); if (ed.undo.length > 30) ed.undo.shift();
+  painting = true; cv.setPointerCapture(e.pointerId); paintAt(e); };
+cv.onpointermove = e => { if (painting) paintAt(e); };
+cv.onpointerup = cv.onpointercancel = () => painting = false;
+$("undoEdit").onclick = () => { if (ed.undo.length) { ed.data = ed.undo.pop(); drawEditor(); } };
+$("saveEdit").onclick = () => {
+  if (!ed.data) return;
+  let s = ""; for (let i = 0; i < ed.data.length; i += 8192) s += String.fromCharCode.apply(null, ed.data.subarray(i, i + 8192));
+  api("/api/map/edit", {name: ed.name, data: btoa(s)}).then(r => {
+    $("editMsg").textContent = r.ok ? `Saved ${ed.name}: ${r.changed} cells changed. Start again to use it.` : r.message; refreshMaps(); });
+};
+
+// ---------- mic
+function renderCheck(c) {
+  const out = $("checkOut");
+  if (!c || c.phase === "idle") return;
+  const left = c.until ? Math.max(0, Math.ceil(c.until - Date.now() / 1000)) : "";
+  if (c.phase === "quiet") { out.className = "callout warn"; out.innerHTML = `<b>Stay quiet…</b> ${left}s`; }
+  else if (c.phase === "speak") { out.className = "callout good"; out.innerHTML = `<b>Speak now!</b> ${left}s`; }
+  else if (c.phase === "analysing") { out.className = "callout"; out.textContent = "Analysing…"; }
+  else if (c.phase === "error") { out.className = "callout bad"; out.textContent = "Check failed: " + c.error; }
+  else if (c.phase === "done") {
+    out.className = "callout " + (c.verdict === "good" ? "good" : c.verdict === "ok" ? "warn" : "bad");
+    out.innerHTML = `Voice is <b>${c.snr_db} dB</b> above the room (${c.verdict}; over 20 is good).<br>
+      Room ${c.noise_db} dBFS · voice ${c.voice_db} dBFS${c.clipped ? ` · <b>${c.clipped} clipped samples</b>` : ""}<br>
+      Task's gate: ${c.gate_db} dB (needs ${c.gate_needed}) → <b>${c.gate_pass ? "accepted" : "would be IGNORED"}</b><br>
+      Whisper heard: “${c.heard || "(nothing)"}”`;
+  }
+}
+$("checkBtn").onclick = () => api("/api/mic/check", {});
+$("speechBtn").onclick = () => {
+  const running = $("speechBtn").dataset.running === "running";
+  api("/api/speech_test", {action: running ? "stop" : "start"}).then(r => {
+    if (!r.ok) alert(r.message); else if (!running) selectLog("speech_test"); });
+};
+function loadSettings() {
+  api("/api/settings").then(s => {
+    $("settings").innerHTML = Object.entries(s).map(([k, v]) =>
+      `<tr><td>${v.label}<div class="hint" style="margin:0">${k}</div></td>
+       <td style="text-align:right"><input type="number" data-k="${k}" value="${v.value}" min="${v.min}" max="${v.max}" step="0.1"></td></tr>`).join("");
+  });
+}
+$("saveSettings").onclick = () => {
+  const body = {}; document.querySelectorAll("#settings input").forEach(i => body[i.dataset.k] = i.value);
+  api("/api/settings", body).then(r => { $("settingsMsg").textContent = r.ok ? "Saved – restart the task to use them." : r.message; });
+};
+let lastRecs = "";
+function loadRecs() {
+  api("/api/recordings").then(list => {
+    const key = list.join(","); if (key === lastRecs) return; lastRecs = key;
+    $("recs").className = list.length ? "" : "muted";
+    $("recs").innerHTML = list.length ? list.slice(0, 12).map(n =>
+      `<div class="rec"><span class="muted">${n}</span><audio controls preload="none" src="/rec/${n}"></audio></div>`).join("") : "None yet.";
+  });
+}
+
+// ---------- review
+function loadHost() { api("/api/host").then(h => { $("hostName").value = h.name; $("hostDrink").value = h.drink; $("hostInterest").value = h.interest; }); }
+$("saveHost").onclick = () => api("/api/host", {name: $("hostName").value, drink: $("hostDrink").value, interest: $("hostInterest").value})
+  .then(r => $("hostMsg").textContent = r.ok ? "Saved – used from the next Start." : r.message);
+function esc(t) { return t.replace(/[&<>]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;"}[c])); }
+function loadReview() {
+  api("/api/review").then(r => {
+    const labels = {guest: "guest answers", heard: "heard", problem: "problems", nav: "drives"};
+    $("reviewCounts").innerHTML = Object.entries(labels).map(([k, l]) =>
+      `<span class="badge ${k === "problem" && r.counts[k] ? "bad" : ""}">${l}: ${r.counts[k] || 0}</span>`).join("");
+    $("reviewEvents").innerHTML = r.events.length ? r.events.map(e => `<div class="k-${e.kind}">${esc(e.text)}</div>`).join("")
+      : '<span class="muted">No panel-started run yet.</span>';
+    $("gallery").innerHTML = r.captures.length ? r.captures.map(n => `<a href="/cap/${n}" target="_blank"><img src="/cap/${n}" loading="lazy" title="${n}"></a>`).join("")
+      : '<span class="muted">No captures today.</span>';
+  });
+}
+
+// ---------- logs
+const LOGS = ["task", "vision", "nav2", "base", "wheels", "camera", "slam", "rviz", "speech_test", "panel"];
+let logName = "task", logOffset = -1;
+LOGS.forEach(n => { const b = document.createElement("button"); b.textContent = n; b.id = "tab_" + n;
+  b.onclick = () => selectLog(n); $("logTabs").appendChild(b); });
+function selectLog(n) { logName = n; logOffset = -1; $("logBox").textContent = "";
+  LOGS.forEach(x => $("tab_" + x).classList.toggle("on", x === n)); }
+function pollLog() {
+  const name = logName;
+  api(`/api/log?name=${name}&offset=${logOffset}`).then(r => {
+    if (name !== logName) return;
+    if (r.text) { const box = $("logBox"); box.textContent = (box.textContent + r.text).slice(-200000);
+      if ($("follow").checked) box.scrollTop = box.scrollHeight; }
+    logOffset = r.offset;
+  }).catch(() => {});
+}
+selectLog("task");
+
+// ---------- loop
+let tick = 0;
+function poll() {
+  api("/api/status?meter=" + (!document.hidden && currentTab === "mic" ? 1 : 0)).then(render).catch(() => {
+    $("phase").textContent = "panel offline"; $("phase").className = "badge bad"; });
+  pollLog();
+  if (currentTab === "mic" && tick % 5 === 0) loadRecs();
+  if (currentTab === "map" && tick % 3 === 0) refreshMaps();
+  if (currentTab === "review" && tick % 10 === 0) loadReview();
+  tick++;
+}
+setInterval(poll, 700); poll();
+</script>
+</body>
+</html>

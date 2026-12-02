@@ -10,7 +10,9 @@ class Ear:
         self.CHUNK = config.EAR_CHUNK # Replaces 1280
         self.RATE = config.MIC_RATE   # Replaces 16000
 
-    def wait_for_wake_word(self):
+    def wait_for_wake_word(self, cancel=None):
+        """Block until "Hey Jarvis" is heard, or cancel() returns True (2 Dec: the control
+        panel's Start task button). Either way returns True: the task should start."""
         print("Say 'Hey Jarvis'...")
         
         #open mic
@@ -25,6 +27,11 @@ class Ear:
 
         try:
             while True:
+                if cancel is not None and cancel():
+                    print("[EAR] Start command from the control panel")
+                    stream.stop_stream()
+                    stream.close()
+                    return True
                 data = stream.read(self.CHUNK, exception_on_overflow=False)
                 audio_int = np.frombuffer(data, dtype=np.int16)
                 # Apply modest digital gain before wake-word detection. Clip to int16

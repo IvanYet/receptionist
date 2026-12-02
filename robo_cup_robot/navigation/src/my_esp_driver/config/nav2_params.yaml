@@ -2,7 +2,7 @@ amcl:
   ros__parameters:
     use_sim_time: true
     always_update: true
-    laser_min_range: 0.20      # Ignore support pillars
+    laser_min_range: 0.40      # Ignore support pillars
     laser_max_range: 12.0
     
     set_initial_pose: true
@@ -198,9 +198,9 @@ local_costmap:
           marking: true
           data_type: "LaserScan"
           raytrace_max_range: 3.0
-          raytrace_min_range: 0.20   # Ignores support pillars < 0.40m
+          raytrace_min_range: 0.40   # Ignores support pillars < 0.40m
           obstacle_max_range: 2.5
-          obstacle_min_range: 0.20   # Ignores support pillars < 0.40m
+          obstacle_min_range: 0.40   # Ignores support pillars < 0.40m
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 6.0   # Fast decay: leaves doors open
@@ -233,9 +233,9 @@ global_costmap:
           marking: true
           data_type: "LaserScan"
           raytrace_max_range: 3.0
-          raytrace_min_range: 0.20   # Ignores support pillars < 0.40m
+          raytrace_min_range: 0.40   # Ignores support pillars < 0.40m
           obstacle_max_range: 2.5
-          obstacle_min_range: 0.20   # Ignores support pillars < 0.40m
+          obstacle_min_range: 0.40   # Ignores support pillars < 0.40m
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: true

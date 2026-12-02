@@ -1,4 +1,6 @@
+import difflib
 import json
+import math
 import os
 import re
 import time
@@ -8,22 +10,59 @@ from robo_cup_robot.speech.ear import Ear
 from robo_cup_robot.speech.mouth import Mouth
 from robo_cup_robot.speech.whisper import Scribe
 from robo_cup_robot.speech.recorder import Recorder
+from robo_cup_robot.speech.speech_config import SCRIBE_HINTS
 from robo_cup_robot.task_1.receptionist1 import Receptionist1
 from robo_cup_robot.vision.receptionist_monitor import ReceptionistMonitor
-from robo_cup_robot.vision.drink_finder import drink_position, find_favorite_drink, scan_drinks
+from robo_cup_robot.vision.drink_finder import _canonical_drink, drink_position, find_favorite_drink, scan_drinks
 
 GUEST_RECORDS_FILE = Path(__file__).resolve().parents[1] / "task_1" / "guest_records.json"
 HOST_FILE = Path(__file__).resolve().parents[1] / "task_1" / "host.json"
 # --- WAYPOINTS: set these on the CURRENT map (receptionist_map) before a full run ---
-DOOR_POSE = {"x": -3.5060, "y": -0.5421, "yaw": -1.6650}  # receptionist_map, 2026-11-23
-TABLE_POSE = {"x": 0.0302, "y": 1.5143, "yaw": 0.0540}  # receptionist_map, faces the drinks
+DOOR_POSE = {"x": 2.616, "y": 0.124, "yaw": 3.085}  # receptionist_map_v5, set 2 Dec at the door (scan fit 57%); before: 1.9281, -0.0031, 0.0434
+TABLE_POSE = {"x": 3.9051, "y": -0.1381, "yaw": -1.5906}  # receptionist_map_v5, faces the drinks
 TABLE_BACKWARD_POSE = {
     "x": TABLE_POSE["x"],
     "y": TABLE_POSE["y"],
     "yaw": TABLE_POSE["yaw"] - 3.141592653589793,
 }
 ARM_POINT_HOLD_S = 2.5   # how long the arm holds the pointing pose after speaking
-SEATING_AREA_POSE = {"x": -0.2665, "y": 1.0724, "yaw": 1.6050}  # receptionist_map, faces the chairs
+VLM_PHOTO_SETTLE_S = 2.5  # pause after "take two steps back" before the VLM picture is taken
+TURN_FIRST_DEG = 90.0     # goals further off than this: turn on the spot before driving
+INTRO_TURN_START_DEG = 3.5  # introductions: turn to the guest when more than this off centre (stops within ~2.9)
+# DOOR TRIGGER (2 Dec): at the door the robot waits until a person stands in front of it,
+# inside this distance range, for hold_s (simulates the guest arriving). Read on every
+# check, so the control panel can change it while the task runs. enabled=false: no wait.
+DOOR_TRIGGER_FILE = Path(__file__).resolve().parent / "door_trigger.json"
+DOOR_TRIGGER_DEFAULTS = {"enabled": True, "min_distance_m": 0.5, "max_distance_m": 1.8,
+                         "hold_s": 2.0, "center_fraction": 0.6, "gap_s": 0.5}
+SEATING_AREA_POSE = {"x": 3.9833, "y": 1.9927, "yaw": 1.5378}  # receptionist_map_v5, faces the chairs
+
+
+def _map_locations():
+    """LOCATIONS PER MAP (2 Dec): door/table/seats saved by the control panel for the map
+    Nav2 runs on, in <map>.locations.json next to it. The panel passes that map in
+    RECEPTIONIST_MAP. Without it (or the file) the values above are used."""
+    map_yaml = os.environ.get("RECEPTIONIST_MAP", "").strip()
+    if not map_yaml:
+        return None, {}
+    path = Path(map_yaml).with_suffix(".locations.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return path, {}
+    good = {
+        name: {k: float(pose[k]) for k in ("x", "y", "yaw")}
+        for name, pose in data.items()
+        if isinstance(pose, dict) and all(isinstance(pose.get(k), (int, float)) for k in ("x", "y", "yaw"))
+    }
+    return path, good
+
+
+MAP_LOCATIONS_FILE, _MAP_LOCATIONS = _map_locations()
+DOOR_POSE = _MAP_LOCATIONS.get("door", DOOR_POSE)
+TABLE_POSE = _MAP_LOCATIONS.get("table", TABLE_POSE)
+SEATING_AREA_POSE = _MAP_LOCATIONS.get("seats", SEATING_AREA_POSE)
+TABLE_BACKWARD_POSE = {"x": TABLE_POSE["x"], "y": TABLE_POSE["y"], "yaw": TABLE_POSE["yaw"] - math.pi}
 
 def timed(label, func, *args, **kwargs):
     started = time.perf_counter()
@@ -31,6 +70,96 @@ def timed(label, func, *args, **kwargs):
         return func(*args, **kwargs)
     finally:
         print(f"[TIMING] {label}: {time.perf_counter() - started:.2f}s")
+
+
+# FACE (1 Dec, additive): Wei Heng V3.2 yellow face on the mini screen (robo_cup_robot/face).
+# Fire-and-forget telemetry only: the task never waits for, or depends on, the face.
+_FACE = None               # set in main() to ReceptionistMonitor.face
+_FACE_TASK_ACTIVE = False  # True between start:receptionist and its terminal event
+_FACE_PROCESS = None
+
+
+def _face(expression=None, event=None):
+    global _FACE_TASK_ACTIVE
+    if event and event.startswith("start:"):
+        _FACE_TASK_ACTIVE = True
+    elif event:
+        _FACE_TASK_ACTIVE = False
+    if _FACE is not None:
+        _FACE(expression=expression, event=event)
+
+
+def _start_face():
+    """Start exactly one face process (skipped if one already runs or RECEPTIONIST_FACE=0)."""
+    import atexit
+    import subprocess
+    if os.environ.get("RECEPTIONIST_FACE", "1") == "0":
+        print("[FACE] Disabled (RECEPTIONIST_FACE=0)")
+        return None
+    running = subprocess.run(["pgrep", "-f", "weiheng_face_bridge.face_node"],
+                             capture_output=True, text=True).stdout.split()
+    if running:
+        print(f"[FACE] A face is already running (pid {' '.join(running)}); not starting another")
+        return None
+    helper = Path(__file__).resolve().parents[1] / "face_on_mini.py"
+    try:
+        process = subprocess.Popen(["/usr/bin/python3", str(helper)])
+    except Exception as exc:
+        print(f"[FACE] Could not start the face: {exc}")
+        return None
+    print(f"[FACE] Started the face display (pid {process.pid})")
+    atexit.register(_stop_face)
+    return process
+
+
+def _publish_face_event_fresh(event, wait_s=1.5):
+    """Publish one face task event from a new ROS context (used at exit only)."""
+    global _FACE_TASK_ACTIVE
+    _FACE_TASK_ACTIVE = False
+    try:
+        import rclpy
+        from rclpy.context import Context
+        from std_msgs.msg import String
+        context = Context()
+        rclpy.init(context=context)
+        node = rclpy.create_node("receptionist_face_exit", context=context)
+        publisher = node.create_publisher(String, "/robot/face/task_event", 10)
+        deadline = time.monotonic() + wait_s
+        while publisher.get_subscription_count() == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        publisher.publish(String(data=event))
+        time.sleep(0.3)  # let it leave before the context closes
+        node.destroy_node()
+        rclpy.shutdown(context=context)
+        print(f"[FACE] Sent {event} on exit")
+    except Exception as exc:
+        print(f"[FACE] Could not send {event} on exit: {exc}")
+
+
+def _stop_face():
+    """On exit (Ctrl+C or crash) mid-task: cancel:receptionist, then close the face."""
+    import signal
+    import subprocess
+    if _FACE_TASK_ACTIVE:
+        try:
+            import rclpy
+            ros_up = rclpy.ok()
+        except Exception:
+            ros_up = False
+        if ros_up:
+            _face(event="cancel:receptionist")
+            time.sleep(0.2)  # let the event leave before the face closes
+        else:
+            # Ctrl+C: rclpy's own SIGINT handler has already shut the task's ROS
+            # context down, so send the event over a fresh, short-lived one.
+            _publish_face_event_fresh("cancel:receptionist")
+    process = _FACE_PROCESS
+    if process is not None and process.poll() is None:
+        process.send_signal(signal.SIGINT)
+        try:
+            process.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            process.terminate()
 
 def main():
     print("--- SYSTEM STARTUP ---")
@@ -43,6 +172,10 @@ def main():
     # This ROS node provides the Nav2 action client used by the receptionist flow.
     receptionist_monitor = ReceptionistMonitor()
     receptionist_monitor.start()
+    # FACE (1 Dec, additive): publishers live on the monitor's existing node.
+    global _FACE, _FACE_PROCESS
+    _FACE = getattr(receptionist_monitor, "face", None)
+    _FACE_PROCESS = _start_face()
     # Optional standalone arm (navigation/src/receptionist_arm). Only publishes
     # its supervision topics; the arm node alone owns the arm serial port.
     if receptionist_monitor._node is not None:
@@ -59,11 +192,15 @@ def main():
         except Exception as exc:
             print(f"[ARM] Arm supervision unavailable; continuing without pointing: {exc}")
 
+    print(f"[NAV] Locations from {MAP_LOCATIONS_FILE if _MAP_LOCATIONS else 'main.py defaults'}: "
+          f"door {DOOR_POSE}, table {TABLE_POSE}, seats {SEATING_AREA_POSE}")
     timed("Speak startup message", mouth.speak, "System online.")
     print("--- READY ---")
 
     while True:
-        if timed("Wait for wake word", ear.wait_for_wake_word):
+        start_button = getattr(receptionist_monitor, "take_task_command", None)
+        if timed("Wait for wake word", ear.wait_for_wake_word,
+                 (lambda: start_button("go")) if start_button else None):
             # For this receptionist prototype, the wake word starts the flow.
             run_receptionist1(recorder, scribe, mouth, receptionist_monitor)
             print("--- WAITING ---")
@@ -75,16 +212,20 @@ def run_receptionist1(recorder, scribe, mouth, receptionist_monitor=None):
     RoboCup scores each guest separately, so a failed step is reported and
     skipped; it never ends the whole task.
     """
+    _face(event="start:receptionist")  # FACE: wake word heard, the task starts -> smile
     if receptionist_monitor is None:
         mouth.speak("I cannot start the receptionist task because navigation is unavailable.")
+        _face(event="fail:receptionist")  # FACE
         return
 
     if not receptionist_monitor.wait_for_identity_ready(timeout=60.0):
         mouth.speak("Guest identity vision is not ready. Please check the camera and OSNet model.")
+        _face(event="fail:receptionist")  # FACE
         return
 
     if not receptionist_monitor.wait_for_navigation(timeout=30.0):
         mouth.speak("Navigation is not ready. Please check Nav2 and try again.")
+        _face(event="fail:receptionist")  # FACE
         return
     # The arm homes on its own right after startup (before the test clock runs).
     # If it is somehow still homing, wait: it fails closed if the base moves.
@@ -92,6 +233,9 @@ def run_receptionist1(recorder, scribe, mouth, receptionist_monitor=None):
     if arm is not None and arm.available():
         homed = timed("Arm homing", arm.wait_homed, 180.0)
         print(f"[RECEPTIONIST1] Arm homed: {homed} (status {arm.status()})")
+    # RETURN TO START (2 Dec): remember where the task started, to drive back at the end.
+    start_pose = getattr(receptionist_monitor, "current_map_pose", lambda: None)()
+    print(f"[RECEPTIONIST1] Start pose: {start_pose}")
     mouth.speak("I am going to the door.")
     drive(receptionist_monitor, "Navigate to door", DOOR_POSE)
 
@@ -104,6 +248,8 @@ def run_receptionist1(recorder, scribe, mouth, receptionist_monitor=None):
         if guest_number == 2:
             mouth.speak("I will return to welcome the next guest.")
             drive(receptionist_monitor, "Return to door for second guest", DOOR_POSE)
+        timed(f"Wait for guest {guest_number} at the door", wait_for_guest_at_door,
+              receptionist_monitor, guest_number)
         try:
             guest = welcome_and_escort_guest(
                 guest_number, recorder, scribe, mouth, receptionist_monitor,
@@ -118,11 +264,89 @@ def run_receptionist1(recorder, scribe, mouth, receptionist_monitor=None):
             guests.append(guest)
 
     introduce_guests(guests, mouth, receptionist_monitor)
+    if start_pose:
+        mouth.speak("I am going back to my starting position.")
+        drive(receptionist_monitor, "Return to start position", start_pose)
+    else:
+        print("[RECEPTIONIST1] No start pose from AMCL; staying here.")
+    # FACE: the last introduction has finished playing (speak() blocks) -> sleep.
+    _face(event="complete:receptionist")
+
+
+def load_door_trigger():
+    settings = dict(DOOR_TRIGGER_DEFAULTS)
+    try:
+        settings.update(json.loads(DOOR_TRIGGER_FILE.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass
+    return settings
+
+
+def wait_for_guest_at_door(receptionist_monitor, guest_number):
+    """Wait at the door until a person stands in range for hold_s (the guest arriving).
+
+    Guest 2 only counts someone not enrolled yet (not guest 1 or the host). Short
+    detection gaps (gap_s) do not restart the timer. The control panel's
+    "Guest is here" button ends the wait at once.
+    """
+    nearest = getattr(receptionist_monitor, "nearest_person_in_front", None)
+    if nearest is None or not load_door_trigger()["enabled"]:
+        return True
+    print(f"[DOOR] Waiting for guest {guest_number} to stand in front of the robot")
+    started = last_print = time.monotonic()
+    in_range_since = last_seen = None
+    while True:
+        settings = load_door_trigger()
+        if not settings["enabled"]:
+            print("[DOOR] Door trigger switched off; continuing")
+            return True
+        if receptionist_monitor.take_task_command("guest_here"):
+            print("[DOOR] 'Guest is here' from the control panel")
+            return True
+        now = time.monotonic()
+        distance = nearest(float(settings["center_fraction"]), new_only=guest_number > 1)
+        if distance is not None and settings["min_distance_m"] <= distance <= settings["max_distance_m"]:
+            last_seen = now
+            in_range_since = in_range_since or now
+        elif in_range_since and now - last_seen > settings["gap_s"]:
+            in_range_since = None
+        held = now - in_range_since if in_range_since else 0.0
+        if held >= settings["hold_s"]:
+            print(f"[DOOR] Guest {guest_number} arrived: {distance}m for {held:.1f}s "
+                  f"(waited {now - started:.0f}s)")
+            return True
+        if now - last_print >= 5.0:
+            last_print = now
+            print(f"[DOOR] Still waiting: nearest person {distance}m, in range {held:.1f}/"
+                  f"{settings['hold_s']}s (range {settings['min_distance_m']}-{settings['max_distance_m']}m)")
+        time.sleep(0.1)
+
+
+def turn_toward_goal(receptionist_monitor, pose, label):
+    """Turn on the spot to face the goal when it is more than 90 deg to the side or behind.
+
+    2 Dec: from the new door spot the drinks table is behind the robot. Nav2's
+    path follower turned around slowly while trying to drive, hit "Failed to make
+    progress" every 10 s and recovered again: 54-107 s instead of ~12 s.
+    """
+    here = getattr(receptionist_monitor, "current_map_pose", lambda: None)()
+    spin = getattr(receptionist_monitor, "_spin_by", None)
+    if not here or spin is None:
+        return
+    dx, dy = pose["x"] - here["x"], pose["y"] - here["y"]
+    if math.hypot(dx, dy) < 0.5:
+        return  # a turn-in-place goal (e.g. turning to the guest): Nav2 handles that
+    turn = math.atan2(dy, dx) - here["yaw"]
+    turn = math.atan2(math.sin(turn), math.cos(turn))  # -pi..pi
+    if abs(turn) > math.radians(TURN_FIRST_DEG):
+        print(f"[NAV] {label}: goal is {math.degrees(turn):.0f} deg off; turning to face it first")
+        timed(f"{label}: turn to face the goal", spin, turn)
 
 
 def drive(receptionist_monitor, label, pose, retries=1):
     """Navigate with one retry. Returns success; the caller carries on either way."""
     receptionist_monitor.stop_gaze()  # gaze and Nav2 both command /cmd_vel
+    turn_toward_goal(receptionist_monitor, pose, label)
     for attempt in range(retries + 1):
         if timed(label, receptionist_monitor.navigate_to_pose, **pose):
             return True
@@ -134,25 +358,33 @@ def ask_name(guest_number, recorder, scribe, mouth, max_rounds=8):
     """Name dialogue with the spelled-out confirmation. Returns the name or None."""
     task = Receptionist1()
     recorder.calibrate()
-    mouth.speak(task.start())
+    last_question = task.start()
+    mouth.speak(last_question)
     for _ in range(max_rounds):
         if task.complete:
             break
         filename = listen(mouth, recorder, "Record receptionist response")
         if not filename:
             recorder.calibrate()
-            mouth.speak("I didn't hear you. What is your name?")
+            # 2 Dec: repeat the question the guest is answering (it asked "What is your
+            # name?" even while waiting for a yes/no on the spelling).
+            mouth.speak("Sorry, I didn't hear you. " + last_question)
             continue
         try:
-            guest_text = timed("Transcribe receptionist response", scribe.listen, filename)
+            _face("normal")  # FACE: recording ended, transcribing -> loading
+            guest_text = timed("Transcribe receptionist response", scribe.listen, filename,
+                               hint=SCRIBE_HINTS["name"])
+            _face("smile")  # FACE: transcript ready
             print(f"[RECEPTIONIST1 GUEST {guest_number}]: {guest_text}")
             reply = task.respond(guest_text)
             if reply:
                 reply = normalize_spelling_for_speech(reply)
+                last_question = reply
                 if not task.complete:
                     recorder.calibrate()
                 timed("Speak receptionist response", speak_receptionist_reply, mouth, reply)
         except Exception as exc:
+            _face("smile")  # FACE: transcription/reply error, back to smiling before the retry
             print(f"[RECEPTIONIST1 ERROR] {exc}")
             recorder.calibrate()
             mouth.speak("Sorry, could you please repeat that?")
@@ -187,16 +419,14 @@ def welcome_and_escort_guest(
         if not enrolled:
             enrolled = receptionist_monitor.enroll_guest_identity(guest_id, timeout=25.0)
     print(f"[RECEPTIONIST1] Guest {guest_number} enrolled: {bool(enrolled)}")
-    if enrolled and guest_number == 1:
-        # Background VLM description, spoken to guest 2 later (bonus points).
-        receptionist_monitor.request_guest_description(guest_id)
     try:
         save_guest_record(guest_id=guest_id, name=name)
     except OSError as exc:
         print(f"[RECEPTIONIST1] Could not save guest identity record: {exc}")
 
     interest = ask_and_confirm_preference(
-        "What is your interest?", "interest", recorder, scribe, mouth
+        "What is your interest? Please answer in a sentence, like: my interest is football.",
+        "interest", recorder, scribe, mouth
     )
 
     # Drinks: look at the table once on arrival, then turn to the guest once.
@@ -213,10 +443,27 @@ def welcome_and_escort_guest(
     receptionist_monitor.start_gaze(guest_id)
     mouth.speak("Please speak after you hear a sound.")
     drink = ask_and_confirm_preference(
-        "What is your favorite drink?", "favorite drink", recorder, scribe, mouth
+        "What is your favorite drink? Please answer in a sentence, like: my favorite drink is coffee.",
+        "favorite drink", recorder, scribe, mouth
     )
     if drink:
         mouth.speak(drink_message(drink, observed))
+
+    if enrolled and guest_number == 1:
+        # Background VLM description, spoken to guest 2 later (bonus points).
+        # Requested here, not at the door: the robot is facing the guest (good
+        # crop) and listens to no one again until guest 2 is at the door, so the
+        # CPU-heavy VLM cannot slow Whisper (1 Dec: 24 s transcription at the door).
+        # 2 Dec: say so out loud. At the table the guest stands ~1.2 m away and the
+        # crop cut off their head; two steps back fits head to shoes, and standing
+        # still facing the robot gives the VLM a sharp, front-on picture.
+        mouth.speak(
+            "Before we go on, please take two steps back and stand still for a moment. "
+            "I am taking note of how you look, so I can describe you to the next guest."
+        )
+        time.sleep(VLM_PHOTO_SETTLE_S)  # let the guest step back and the person box catch up
+        receptionist_monitor.request_guest_description(guest_id)
+        mouth.speak("Thank you, got it.")
 
     if first_guest is not None:
         describe_first_guest(first_guest, mouth, receptionist_monitor)
@@ -269,7 +516,9 @@ def drink_message(drink, observed):
 def describe_first_guest(first_guest, mouth, receptionist_monitor):
     """Tell guest 2 what guest 1 looks like (VLM, attributes it was sure about only)."""
     result = receptionist_monitor.guest_description(first_guest["guest_id"], timeout=3.0)
+    print(f"[RECEPTIONIST1] VLM result for guest 1: {result}")  # LOG (2 Dec)
     sentence = appearance_sentence((result or {}).get("features") or {})
+    print(f"[RECEPTIONIST1] Guest 1 description spoken: {sentence!r}")
     if not sentence:
         print(f"[RECEPTIONIST1] No usable description of guest 1: {result}")
         return
@@ -339,10 +588,24 @@ def introduce_guests(guests, mouth, receptionist_monitor):
     else:
         print(f"[RECEPTIONIST1] Not enough guests to introduce ({len(guests)})")
         return
+    # Decide who is who among the seated people once, comparing them with each
+    # other (robust to guests swapping seats and to small, side-on faces).
+    enrolled_ids = [g["guest_id"] for g in guests if g.get("enrolled") and g.get("guest_id")]
+    placement = {}
+    if enrolled_ids:
+        try:
+            placement = timed("Match seated people to guests",
+                              receptionist_monitor.match_people_to_guests, enrolled_ids, 2.0)
+        except Exception as exc:
+            print(f"[RECEPTIONIST1] Seated guest matching failed: {exc}")
+            placement = {}
     for listener, introduced in pairs:
         if introduced.get("enrolled"):
+            # INTRO_TURN_START_DEG (2 Dec): turn even for small offsets, so the robot visibly
+            # turns from one seated guest to the one next to them.
             timed("Face the guest being introduced", receptionist_monitor.face_guest_once,
-                  introduced["guest_id"], 6.0)
+                  introduced["guest_id"], 6.0, track_id=placement.get(introduced["guest_id"]),
+                  start_deg=INTRO_TURN_START_DEG)
         name, details = guest_details(introduced)
         listener_name = listener.get("name") or "everyone"
         mouth.speak(f"{listener_name}, this is {name}.{details}")
@@ -453,14 +716,23 @@ def ask_and_confirm_preference(question, label, recorder, scribe, mouth, max_att
         mouth.speak(question)
         filename = listen(mouth, recorder, f"Record {label}")
         if not filename:
-            mouth.speak("I didn't hear you. " + question)
+            # 2 Dec: the loop asks the question again; saying it here too made the
+            # robot say the whole question twice in a row.
+            mouth.speak("Sorry, I didn't hear you.")
             continue
 
         try:
-            answer = timed(f"Transcribe {label}", scribe.listen, filename)
+            _face("normal")  # FACE: recording ended, transcribing -> loading
+            answer = timed(f"Transcribe {label}", scribe.listen, filename,
+                           hint=SCRIBE_HINTS.get(label))
+            _face("smile")  # FACE: transcript ready
             answer = answer.strip().strip(" \t\r\n.,!?;:")
             answer = normalize_preference_answer(answer)
+            if label == "favorite drink":
+                answer = snap_to_known_drink(answer)
+            print(f"[RECEPTIONIST1] Heard {label}: {answer!r}")  # LOG (2 Dec)
         except Exception as exc:
+            _face("smile")  # FACE: transcription error, back to smiling before the retry
             print(f"[RECEPTIONIST1] Could not transcribe {label}: {exc}")
             mouth.speak("Sorry, could you repeat that?")
             continue
@@ -469,7 +741,7 @@ def ask_and_confirm_preference(question, label, recorder, scribe, mouth, max_att
                 os.remove(filename)
 
         if not answer:
-            mouth.speak("I didn't catch that. " + question)
+            mouth.speak("Sorry, I didn't catch that.")  # the loop asks the question again
             continue
 
         for _ in range(3):
@@ -478,14 +750,18 @@ def ask_and_confirm_preference(question, label, recorder, scribe, mouth, max_att
             mouth.speak(f"I heard your {spoken_label} is {answer}. Is that right?")
             filename = listen(mouth, recorder, f"Record {label} confirmation")
             if not filename:
-                mouth.speak("Please answer yes or no.")
+                mouth.speak("Sorry, I didn't hear you.")  # the loop repeats "Is that right?"
                 continue
 
             try:
+                _face("normal")  # FACE: recording ended, transcribing -> loading
                 confirmation = timed(
-                    f"Transcribe {label} confirmation", scribe.listen, filename
+                    f"Transcribe {label} confirmation", scribe.listen, filename,
+                    hint=SCRIBE_HINTS["yes/no"],
                 )
+                _face("smile")  # FACE: transcript ready
             except Exception as exc:
+                _face("smile")  # FACE: transcription error, back to smiling before the retry
                 print(f"[RECEPTIONIST1] Could not transcribe confirmation: {exc}")
                 mouth.speak("Sorry, please answer yes or no.")
                 continue
@@ -494,6 +770,7 @@ def ask_and_confirm_preference(question, label, recorder, scribe, mouth, max_att
                     os.remove(filename)
 
             decision = Receptionist1._yes_no(confirmation)
+            print(f"[RECEPTIONIST1] Heard {label} confirmation: {confirmation!r} -> {decision}")  # LOG (2 Dec)
             if decision == "yes":
                 return answer
             if decision == "no":
@@ -503,14 +780,46 @@ def ask_and_confirm_preference(question, label, recorder, scribe, mouth, max_att
     return None
 
 
+KNOWN_DRINKS = ("coffee", "green tea", "mineral water")  # the drinks best.pt can find
+
+
+def snap_to_known_drink(answer):
+    """'Grinty' -> 'green tea': the closest known drink if it is close enough, else the answer."""
+    named = _canonical_drink(answer)  # a known drink said anywhere: "a cup of green tea"
+    if named in KNOWN_DRINKS:
+        if named != answer.lower():
+            print(f"[RECEPTIONIST1] Drink {answer!r} matched to {named!r}")
+        return named
+    match = difflib.get_close_matches(answer.lower(), KNOWN_DRINKS, n=1, cutoff=0.5)
+    if match and match[0] != answer.lower():
+        print(f"[RECEPTIONIST1] Drink {answer!r} matched to {match[0]!r}")
+        return match[0]
+    return answer
+
+
 def normalize_preference_answer(answer):
-    """Remove common first-person framing while keeping the actual preference."""
-    framing = re.compile(
-        r"^(?:my interest is|my favorite drink is|i am interested in|"
-        r"i'm interested in|i like to|i like|i enjoy|i love)\s+",
+    """Keep only the preference keyword(s): "Hi, my interest is reading books, thank you" -> "reading books".
+
+    KEYWORD (2 Dec): the framing may appear anywhere, not only at the start, and the
+    answer stops at the end of that clause; greetings and "please / thank you" are dropped.
+    """
+    framing = re.search(
+        r"\b(?:my (?:favou?rite )?(?:drink|interests?|hobby|hobbies)(?: is| are)?|"
+        r"my favou?rite (?:thing|drink) is|i(?: am|'m) (?:interested in|into)|"
+        r"i (?:really |also )?(?:like to|like|enjoy|love|prefer)|"
+        r"i would like|i'd like|i want|i'll have|can i have|i will have)\s+(.+)$",
+        answer,
         re.IGNORECASE,
     )
-    return framing.sub("", answer, count=1).strip(" \t\r\n.,!?;:")
+    if framing:
+        answer = re.split(r"[.,!?;]", framing.group(1), maxsplit=1)[0]
+    answer = re.sub(
+        r"^(?:(?:hi|hello|hey|uh|um|er|well|so|okay|ok|yes|yeah)\b[\s,.]*)+", "", answer.strip(),
+        flags=re.IGNORECASE,
+    )
+    answer = re.sub(r"^(?:a cup of|a glass of|a bottle of|a|an|some|the)\s+", "", answer, flags=re.IGNORECASE)
+    answer = re.sub(r"[\s,]*(?:please|thank you|thanks)\b.*$", "", answer, flags=re.IGNORECASE)
+    return answer.strip(" \t\r\n.,!?;:")
 
 
 def next_guest_id():

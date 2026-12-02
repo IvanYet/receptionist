@@ -9,7 +9,7 @@ SPEECH_DIR = Path(__file__).resolve().parent
 MIC_RATE = 16000                    #fixed
 MIC_CHANNELS = 1                    #fixed
 MIC_DEVICE_INDEX = None             # Set to the external mic's PyAudio input index
-MIC_INPUT_GAIN = 2.0                 # Digital gain before wake-word and speech detection; raise carefully
+MIC_INPUT_GAIN = 1                 # Digital gain before wake-word and speech detection; raise carefully
 
 # --- EAR (Wake Word) ---
 EAR_CHUNK = 1280                    #fixed
@@ -18,7 +18,7 @@ WAKE_WORD_THRESHOLD = 0.25          # Lower threshold makes "Hey Jarvis" easier 
 # --- RECORDER (Listening) ---
 RECORDER_CHUNK = 512                #fixed
 MAX_RECORDING_DURATION = 10         # Stop after 10 seconds each prompt
-SILENCE_LIMIT = 0.9                 # Keep brief pauses from cutting short a response
+SILENCE_LIMIT = 1.1                 # Keep brief pauses from cutting short a response
 VAD_THRESHOLD = 0.5                 #fixed
 
 # --- NOISE REDUCTION ---
@@ -36,6 +36,27 @@ SCRIBE_PROMPT = (
     "My name is. Is that correct? Yes. No. Please spell your name. "
     "My interest is. My favorite drink is."
 )
+# 2 Dec: one hint per question. With the full prompt above, unclear audio came back as
+# phrases copied from it ("My favorite drink." for a spoken "no"). None = no hint.
+SCRIBE_HINTS = {
+    "name": "My name is. Yes. No.",
+    "yes/no": "Yes. No.",
+    "favorite drink": "My favorite drink is coffee. Green tea. Mineral water.",
+    "interest": None,
+}
+
+# --- LOUDNESS GATE (2 Dec) ---
+# A clip whose loudest moment is not this many dB above the room noise measured just
+# before is treated as "nothing heard". Boosted noise-only clips became "Thanks." /
+# "You." / "Oh." Measured: noise-only clip 4 dB, normal speech about 20 dB above noise.
+LOUDNESS_GATE_DB = 10
+# The clip must stay that loud for this long in total (not one 32 ms knock or click).
+# A "stay quiet" test still recorded 10 s and passed on a single loud moment.
+LOUDNESS_GATE_SECONDS = 0.3
+# The first part of a recording cannot START the answer: the chime's echo in a big hall
+# triggered the speech detector, which then stopped after 1 s of "silence" (2 Dec, run 9).
+# Audio from this time is still kept, so a guest who answers instantly is not cut.
+RECORD_IGNORE_START_S = 0.3
 
 # --- BRAIN (Thinking) ---
 OLLAMA_MODEL = "qwen2.5:1.5b"       # Faster local model with enough capacity for short conversation

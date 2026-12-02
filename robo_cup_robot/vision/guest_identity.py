@@ -127,6 +127,30 @@ class GuestIdentityManager:
             return None, False
         return body, body >= body_threshold
 
+    def similarity_to_guests(self, embedding, face):
+        """{guest_id: score} for one person against every guest, no thresholds.
+
+        Used to decide which of several people is which guest by comparing them
+        with each other (joint matching), which is far more reliable than a
+        yes/no threshold when faces are small or the body view has changed.
+        """
+        scores = {}
+        for guest_id, record in self.guests.items():
+            body = None
+            if embedding is not None:
+                try:
+                    body = self._score(record["gallery"], embedding)
+                except ValueError:
+                    body = None
+            face_score = self._face_score(record.get("faces"), face)
+            if face_score is not None:
+                score = 0.78 * face_score + 0.22 * (body if body is not None else face_score)
+            else:
+                score = body
+            if score is not None:
+                scores[guest_id] = round(float(score), 3)
+        return scores
+
     def matches_other_guest(self, embedding, face):
         """True when a face+body observation already looks like an enrolled guest."""
         for record in self.guests.values():

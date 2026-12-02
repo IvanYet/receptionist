@@ -35,6 +35,8 @@ class ReceptionistMonitor:
         self._fast_image_width = None
         self._fast_people_at = 0.0
         self._cmd_vel_publisher = None
+        self._odom_yaw = None
+        self._odom_at = 0.0
 
     def start(self):
         """Start a ROS 2 subscriber thread; return False when ROS is unavailable."""
@@ -71,6 +73,10 @@ class ReceptionistMonitor:
             self._describe_publisher = self._node.create_publisher(
                 String, "/robot/vision/describe_request", 10
             )
+            # FACE (1 Dec, additive): Wei Heng V3.2 yellow face, see robo_cup_robot/face.
+            self._face_string = String
+            self.face_expression_pub = self._node.create_publisher(String, '/robot/face/expression', 10)
+            self.face_task_event_pub = self._node.create_publisher(String, '/robot/face/task_event', 10)
             self._node.create_subscription(
                 String, "/robot/vision/people_fast", self._on_people_fast, 10
             )
@@ -78,11 +84,25 @@ class ReceptionistMonitor:
             self._node.create_subscription(
                 String, "/robot/vision/guest_description", self._on_guest_description, 10
             )
+            # DOOR TRIGGER (2 Dec): "go" / "guest_here" from the control panel.
+            self._task_command = None
+            self._node.create_subscription(String, "/robot/task/command", self._on_task_command, 10)
             from geometry_msgs.msg import Twist
+            from nav_msgs.msg import Odometry
             self._cmd_vel_publisher = self._node.create_publisher(Twist, "/cmd_vel", 10)
+            self._node.create_subscription(Odometry, "/odom", self._on_odom, 20)
             from geometry_msgs.msg import PoseWithCovarianceStamped
             self._initial_pose_publisher = self._node.create_publisher(
                 PoseWithCovarianceStamped, "/initialpose", 10
+            )
+            # RETURN TO START (2 Dec): latest AMCL map pose. AMCL latches it
+            # (transient local), so the pose set in RViz is here right away.
+            from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+            self._amcl_pose = None
+            self._node.create_subscription(
+                PoseWithCovarianceStamped, "/amcl_pose", self._on_amcl_pose,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                           reliability=ReliabilityPolicy.RELIABLE),
             )
             from nav2_msgs.action import NavigateToPose
             from rclpy.action import ActionClient
@@ -100,6 +120,52 @@ class ReceptionistMonitor:
         except Exception as exc:
             print(f"[VISION] Could not start the receptionist ROS monitor: {exc}")
             return False
+
+    def _on_task_command(self, message):
+        with self._lock:
+            self._task_command = (str(message.data).strip(), time.monotonic())
+
+    def take_task_command(self, name, max_age=5.0):
+        """True (once) if the control panel sent command `name` in the last max_age seconds."""
+        with self._lock:
+            command = getattr(self, "_task_command", None)
+            if command and command[0] == name and time.monotonic() - command[1] <= max_age:
+                self._task_command = None
+                return True
+        return False
+
+    def nearest_person_in_front(self, center_fraction=0.6, new_only=False, max_age=1.0):
+        """Distance (m) of the closest non-seated person in the middle of the camera view, or None.
+
+        center_fraction: share of the image width (centred) that counts as "in front".
+        new_only: skip people already enrolled as a guest or the host.
+        """
+        with self._lock:
+            people = list(self._people or [])
+            age = time.monotonic() - self._last_vision_message_at
+            width = self._fast_image_width or 640
+        if age > max_age:
+            return None
+        low, high = width * (1 - center_fraction) / 2, width * (1 + center_fraction) / 2
+        distances = [
+            float(person["distance_meters"]) for person in people
+            if isinstance(person.get("distance_meters"), (int, float)) and person["distance_meters"] > 0
+            and person.get("center_pixel_x") is not None and low <= person["center_pixel_x"] <= high
+            and person.get("posture") != "sitting"
+            and not (new_only and person.get("guest_id"))
+        ]
+        return min(distances) if distances else None
+
+    def _on_amcl_pose(self, message):
+        pose = message.pose.pose
+        q = pose.orientation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        self._amcl_pose = {"x": pose.position.x, "y": pose.position.y, "yaw": yaw}
+
+    def current_map_pose(self):
+        """Latest AMCL pose as {"x", "y", "yaw"} in the map frame, or None if none yet."""
+        pose = getattr(self, "_amcl_pose", None)
+        return dict(pose) if pose else None
 
     def set_initial_pose(self, x, y, yaw, timeout=2.0):
         """Publish the configured map pose for AMCL when Nav2 is listening."""
@@ -472,6 +538,12 @@ class ReceptionistMonitor:
             self._fast_image_width = width
             self._fast_people_at = time.monotonic()
 
+    def _on_odom(self, message):
+        q = message.pose.pose.orientation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        with self._lock:
+            self._odom_yaw, self._odom_at = yaw, time.monotonic()
+
     def _publish_turn(self, angular_z):
         from geometry_msgs.msg import Twist
         twist = Twist()
@@ -480,8 +552,12 @@ class ReceptionistMonitor:
 
     def face_guest(self, guest_id, duration=None, stop_event=None, gain=1.2,
                    max_speed=0.6, min_speed=0.30, deadband=0.05, lost_timeout=3.0,
-                   on_command=None, fallback_nearest=False, fallback_max_bearing=0.45):
+                   on_command=None, fallback_nearest=False, fallback_max_bearing=0.45,
+                   start_deg=8.0, track_id=None):
         """Turn in place to keep an enrolled guest centred in the camera.
+
+        ``track_id`` (optional) targets that tracked person first; the guest's
+        vision label is used when that track is not in view.
 
         Runs at 10 Hz until ``stop_event`` is set, ``duration`` seconds pass, or
         the guest is not identified for ``lost_timeout`` seconds. Only rotates
@@ -491,6 +567,11 @@ class ReceptionistMonitor:
         if self._cmd_vel_publisher is None:
             print("[GAZE] /cmd_vel publisher unavailable; start() the monitor first.")
             return False
+        from robo_cup_robot.vision.gaze_control import GazeController
+        # Hysteresis (turn when > start_deg off, stop within `deadband`) plus a
+        # Kalman-filtered world direction, as in the Help Me Carry follower.
+        controller = GazeController(start_deg=start_deg, stop_deg=math.degrees(deadband),
+                                    gain=gain, min_speed=min_speed, max_speed=max_speed)
         started = time.monotonic()
         last_seen = started
         centred = False
@@ -506,7 +587,11 @@ class ReceptionistMonitor:
                     people = list(self._fast_people) if fresh else []
                     width = self._fast_image_width
                     fx, cx = self._camera_fx, self._camera_cx
-                matches = [p for p in people if guest_id is not None and p.get("guest_id") == guest_id]
+                matches = []
+                if track_id is not None:  # a person picked by match_people_to_guests
+                    matches = [p for p in people if p.get("tracker_id") == track_id]
+                if not matches:
+                    matches = [p for p in people if guest_id is not None and p.get("guest_id") == guest_id]
                 if not matches and fallback_nearest and people and width:
                     # Guest not (yet) identified: look at the person nearest the
                     # image centre, but never swing far to someone in the background.
@@ -515,7 +600,9 @@ class ReceptionistMonitor:
                     focal = fx or width / (2 * math.tan(math.radians(34.5)))
                     if abs(math.atan2(float(nearest.get("center_pixel_x", 0)) - centre, focal)) <= fallback_max_bearing:
                         matches = [nearest]
-                speed = 0.0
+                with self._lock:
+                    robot_yaw = self._odom_yaw if now - self._odom_at <= 0.5 else None
+                bearing = None
                 if len(matches) == 1 and width:
                     last_seen = now
                     if cx is None:
@@ -524,12 +611,11 @@ class ReceptionistMonitor:
                         fx = width / (2 * math.tan(math.radians(34.5)))
                     # Positive image offset is camera-right, which is negative robot yaw.
                     bearing = math.atan2(float(matches[0]["center_pixel_x"]) - cx, fx)
-                    if abs(bearing) <= deadband:
+                speed, error = controller.update(now, bearing=bearing, robot_yaw=robot_yaw)
+                if bearing is not None:
+                    if speed == 0.0:
                         centred = True
-                    else:
-                        speed = max(min_speed, min(max_speed, gain * abs(bearing)))
-                        speed = -speed if bearing > 0 else speed
-                    status = f"bearing {math.degrees(bearing):+.1f} deg"
+                    status = f"bearing {math.degrees(-error if error is not None else bearing):+.1f} deg"
                 else:
                     status = "ambiguous" if len(matches) > 1 else "not visible"
                     if now - last_seen > lost_timeout:
@@ -770,8 +856,74 @@ class ReceptionistMonitor:
             gaze[1].join(timeout=2.0)
             self._gaze = None
 
-    def face_guest_once(self, guest_id, timeout=10.0, settle_s=0.6):
-        """Turn until the guest is centred and stays centred briefly, then stop."""
+    def match_people_to_guests(self, guest_ids, duration=2.0, label_bonus=0.10, min_score=0.35):
+        """Decide which visible person is which guest by comparing them jointly.
+
+        Collects each person's similarity to every guest for ``duration``
+        seconds and picks the one-to-one pairing with the best total score, so
+        two seated guests who swapped places are still told apart even when
+        neither passes the usual yes/no threshold. A person vision already
+        labels as a guest gets a small bonus for that guest; a person scoring
+        below ``min_score`` for a guest (clearly someone else, e.g. the host)
+        is never paired with that guest. Returns
+        {guest_id: tracker_id} for the guests it could place.
+        """
+        import itertools
+
+        guest_ids = [g for g in guest_ids if g]
+        totals, counts, labels = {}, {}, {}
+        deadline = time.monotonic() + duration
+        last_batch = None
+        while time.monotonic() < deadline:
+            with self._lock:
+                people = self._fast_people
+            if people is not last_batch:
+                last_batch = people
+                for person in people or []:
+                    track = person.get("tracker_id")
+                    scores = person.get("guest_scores") or {}
+                    if track is None or not scores:
+                        continue
+                    counts[track] = counts.get(track, 0) + 1
+                    for guest in guest_ids:
+                        if guest in scores:
+                            totals.setdefault(track, {}).setdefault(guest, []).append(float(scores[guest]))
+                    if person.get("guest_id") in guest_ids:
+                        labels[track] = person["guest_id"]
+            time.sleep(0.05)
+
+        tracks = [t for t in totals if counts.get(t, 0) >= 2]
+        mean = {
+            (t, g): sum(v) / len(v) + (label_bonus if labels.get(t) == g else 0.0)
+            for t in tracks for g, v in totals[t].items()
+            if sum(v) / len(v) >= min_score
+        }
+        best, best_total = {}, None
+        # Place as many guests as possible; among those pairings, the best total.
+        for size in range(min(len(guest_ids), len(tracks)), 0, -1):
+            for chosen_guests in itertools.permutations(guest_ids, size):
+                for chosen_tracks in itertools.permutations(tracks, size):
+                    pairs = list(zip(chosen_guests, chosen_tracks))
+                    if any((t, g) not in mean for g, t in pairs):
+                        continue
+                    total = sum(mean[(t, g)] for g, t in pairs)
+                    if best_total is None or total > best_total:
+                        best_total, best = total, {g: t for g, t in pairs}
+            if best:
+                break
+        print("[MATCH] people vs guests: " + "; ".join(
+            f"track {t} " + ", ".join(f"{g}={mean[(t, g)]:.2f}" for g in guest_ids if (t, g) in mean)
+            + (f" (labelled {labels[t]})" if t in labels else "")
+            for t in tracks) + f" -> {best}")
+        return best
+
+    def face_guest_once(self, guest_id, timeout=10.0, settle_s=0.6, track_id=None, start_deg=8.0):
+        """Turn until the guest is centred and stays centred briefly, then stop.
+
+        start_deg: only turn when the guest is more than this far off centre. The
+        introductions pass a small value (2 Dec): two seated neighbours are only
+        ~10 deg apart, so with 8 deg the robot often did not turn between them.
+        """
         done = threading.Event()
         centred_since = [None]
 
@@ -784,7 +936,8 @@ class ReceptionistMonitor:
             else:
                 centred_since[0] = None
 
-        return self.face_guest(guest_id, duration=timeout, stop_event=done, on_command=on_command)
+        return self.face_guest(guest_id, duration=timeout, stop_event=done, on_command=on_command,
+                               track_id=track_id, start_deg=start_deg)
 
     def guest_blocking_seats(self, guest_id):
         """True when this guest stands in front of a chair (hiding it from the camera)."""
@@ -906,6 +1059,16 @@ class ReceptionistMonitor:
             return None
         with self._lock:
             return self._description
+
+    def face(self, expression=None, event=None):
+        """FACE (1 Dec, additive): fire-and-forget; the task never waits for the face."""
+        try:
+            if event:
+                self.face_task_event_pub.publish(self._face_string(data=event))
+            if expression:
+                self.face_expression_pub.publish(self._face_string(data=expression))
+        except Exception:
+            pass
 
     def stop(self):
         """Stop this subscriber without shutting down another ROS context."""
